@@ -6,6 +6,7 @@ import {frontendImplementationPrompt,FORGEWEB_MASTER_GENERATION_PROMPT} from './
 import {fileDependencyContext} from './file-context.ts';
 import {generateSchemaStage} from './schema-stage.ts';
 import {frontendSourceIssues} from './frontend-quality.ts';
+import {definedStylesheetClasses,undefinedClassIssues} from './style-coverage.ts';
 type File={path:string;content:string;requirementIds:string[]};
 type Request=(prompt:string,path:string,budget:number)=>Promise<{files:File[]}>;
 // Source paths ("src/pages/DashboardPage.tsx", "TaskList.tsx") and route paths ("/tasks/:id")
@@ -53,7 +54,7 @@ function rejectionReason(response:{files:File[]},path:string,requirements:Set<st
  if(path==='frontend/preview.html'){const issues=previewIssues(file.content,productName);return issues.length?`preview ${issues.join('; ')}`:undefined;}
  if(!/\.tsx?$/.test(path))return undefined;
  // File-local quality issues only; whole-application checks run after every file exists.
- const issues=frontendSourceIssues([...accepted,file]).filter(issue=>issue.startsWith(`${path}:`));
+ const issues=[...frontendSourceIssues([...accepted,file]).filter(issue=>issue.startsWith(`${path}:`)),...undefinedClassIssues([...accepted,file],path)];
  return issues.length?issues.join('; '):undefined;
 }
 export async function generateFrontendPages(spec:MasterSpecification,request:Request,evidence:GenerationEvidence,progress?:(text:string)=>Promise<void>,checkpoint?:(files:File[])=>Promise<void>):Promise<{files:File[]}>{
@@ -72,9 +73,14 @@ export async function generateFrontendPages(spec:MasterSpecification,request:Req
   await evidence.record({event:'frontend_context_size',path,sourceCharacters:files.reduce((sum,file)=>sum+file.content.length,0),sentDependencyCharacters:dependencies.reduce((sum,file)=>sum+file.content.length,0)});
   const requestBrief=path.endsWith('styles.css')?[
    'Generate exactly one complete plain CSS stylesheet, not React, HTML, JavaScript, Tailwind output or a whole application. Return JSON containing only the requested file. Use a compact shared design system with variables, responsive sidebar/navigation, forms, tables/cards, buttons, validation/empty states, visible keyboard focus, and reduced-motion support. Aim for 6000-10000 characters of CSS; do not reproduce an entire design export or add redundant variants. Close every rule. Pages and behavior are generated separately.',
+   'The React files generated after this stylesheet may use ONLY the class names it defines. Define reusable classes for the app shell (header, navigation, main, footer), page headers, cards, grids, tables, form fields and field errors, button variants, a badge for each enum value in the schema, modal and drawer, alert banners, loading spinner, empty state, and an sr-only utility.',
    JSON.stringify({productName:spec.productName,customerPrompt:spec.prompt,visualDirection:spec.architecture.frontend.visualDirection,pages:spec.architecture.frontend.pages,requirementIds:[...requirements]})
   ].join('\n\n'):frontendImplementationPrompt(spec,true,true);
+  // The dependency summary of styles.css keeps colours and variables, not its selectors,
+  // so React files are given the exact class list they are checked against.
+  const stylesheetClasses=path.endsWith('.tsx')?definedStylesheetClasses(files):undefined;
   const prompt=[requestBrief,`STAGED OVERRIDE: Return ONLY ${path}; all other files are generated separately. Approved paths: ${JSON.stringify(paths)}. Shared state, cart and navigation belong to App/Shell; pages use explicit props and the shared API module. Do not inline other pages. ${index>=0?'Implement only approved page '+JSON.stringify(spec.architecture.frontend.pages[index])+'.':''}`,
+   ...(stylesheetClasses?[`STYLESHEET: frontend/src/styles.css is already generated and frozen. It defines only these classes: ${JSON.stringify(stylesheetClasses)}. Every className must use only these names; a file that uses any other class is rejected because nothing styles it. For one-off layout, use an inline style attribute.`]:[]),
    'The canonical schema and deterministic frontend/src/lib/contracts.ts below are frozen. Import their types/constants into api.ts and pages; never regenerate duplicate DTOs or independent enum values. All API requests MUST call generated contractRouteN helpers (index N matches CONTRACT_ROUTES), with params object, typed body or undefined, optional query object, optional AbortSignal. No fetch/XMLHttpRequest/axios/WebSocket outside contracts.ts. api.ts may wrap helpers for domain naming, errors and formatting and re-export imported types. Do not edit generated contracts. Independent workflows will execute after generation.',
    path.endsWith('/lib/api.ts')?'Freeze categorical choices in this shared API module as explicit literal unions/enums and exported constants when the UI restricts choices. Do not use an unconstrained string alias for a restricted enum. Request/response fields, units and error shapes are the immutable handoff to Python.':'UI categorical choices must come from the shared API module or real server metadata; never invent a different local enum. Preserve existing dependency exports and types.',
    'Use public stable images, never credential-bearing or signed URLs. Preserve the exact dependency exports below. Omitted function bodies already exist; do not recreate them. Preview is a separate concise self-contained HTML document with real scripted navigation and interactions; actual full-stack behavior is provided by React and FastAPI.',JSON.stringify(dependencies)].join('\n\n');
