@@ -60,13 +60,14 @@ export async function generateFrontendPages(spec:MasterSpecification,request:Req
  const pages=frontendPagePaths(spec),paths=['package.json','frontend/src/lib/api.ts','frontend/src/styles.css','frontend/src/components/Shell.tsx',...pages,'frontend/src/App.tsx','frontend/src/main.tsx','INTERACTIONS.md','frontend/preview.html'];
  const files:File[]=await generateSchemaStage(spec,request,evidence),requirements=new Set(spec.requirements.map(r=>r.id)),brief=frontendImplementationPrompt(spec);
  await checkpoint?.([...files]);
- for(const path of paths){
+ // files also holds the schema and its bindings, so progress counts positions in paths.
+ for(const [position,path] of paths.entries()){
   const dependencies=fileDependencyContext(files,path.endsWith('preview.html')?'frontend/src/App.tsx':path);
   // Cache identity includes the approved brief, exact dependency bodies, and plan.
   // Requests contain signatures only; metadata bookkeeping never invalidates it.
   const key='frontend-pages-v1:'+digest(JSON.stringify({project:spec.projectId,policy:FORGEWEB_MASTER_GENERATION_PROMPT,brief,paths,path,dependencies:files.map(f=>[f.path,digest(f.content)])}));
   const cached=await evidence.cachedFile(key);
-  if(cached&&!rejectionReason({files:[cached]},path,requirements,files,spec.productName)){files.push(cached);await checkpoint?.([...files]);await progress?.(`Reusing checked frontend ${files.length}/${paths.length}: ${path}.`);continue;}
+  if(cached&&!rejectionReason({files:[cached]},path,requirements,files,spec.productName)){files.push(cached);await checkpoint?.([...files]);await progress?.(`Reusing checked frontend ${position+1}/${paths.length}: ${path}.`);continue;}
   const index=pages.indexOf(path),budget=path.endsWith('preview.html')?8000:6000;
   await evidence.record({event:'frontend_context_size',path,sourceCharacters:files.reduce((sum,file)=>sum+file.content.length,0),sentDependencyCharacters:dependencies.reduce((sum,file)=>sum+file.content.length,0)});
   const requestBrief=path.endsWith('styles.css')?[
@@ -77,7 +78,7 @@ export async function generateFrontendPages(spec:MasterSpecification,request:Req
    'The canonical schema and deterministic frontend/src/lib/contracts.ts below are frozen. Import their types/constants into api.ts and pages; never regenerate duplicate DTOs or independent enum values. All API requests MUST call generated contractRouteN helpers (index N matches CONTRACT_ROUTES), with params object, typed body or undefined, optional query object, optional AbortSignal. No fetch/XMLHttpRequest/axios/WebSocket outside contracts.ts. api.ts may wrap helpers for domain naming, errors and formatting and re-export imported types. Do not edit generated contracts. Independent workflows will execute after generation.',
    path.endsWith('/lib/api.ts')?'Freeze categorical choices in this shared API module as explicit literal unions/enums and exported constants when the UI restricts choices. Do not use an unconstrained string alias for a restricted enum. Request/response fields, units and error shapes are the immutable handoff to Python.':'UI categorical choices must come from the shared API module or real server metadata; never invent a different local enum. Preserve existing dependency exports and types.',
    'Use public stable images, never credential-bearing or signed URLs. Preserve the exact dependency exports below. Omitted function bodies already exist; do not recreate them. Preview is a separate concise self-contained HTML document with real scripted navigation and interactions; actual full-stack behavior is provided by React and FastAPI.',JSON.stringify(dependencies)].join('\n\n');
-  await progress?.(`Generating frontend ${files.length+1}/${paths.length}: ${path}.`);
+  await progress?.(`Generating frontend ${position+1}/${paths.length}: ${path}.`);
   let response=await request(prompt,path,budget);
   // One bounded retry of THIS file only, with the exact rejection reason. Accepted
   // files are never re-requested; a second rejection stops with a resumable error.
