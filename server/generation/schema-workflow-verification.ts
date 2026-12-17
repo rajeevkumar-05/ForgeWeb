@@ -22,7 +22,16 @@ def normalized(value,definitions,seen=frozenset()):
         if name in seen: return {'recursiveRef':name}
         assert name in definitions,'Unresolved route schema reference'
         return normalized(definitions[name],definitions,seen|{name})
-    return {key:normalized(item,definitions,seen) for key,item in value.items() if key not in ('title','description','examples','example','$defs')}
+    # "default": null on an optional field is redundant: optionality comes from
+    # "required" and nullability from the type. FastAPI's OpenAPI omits it where
+    # Pydantic includes it, so it is ignored on both sides.
+    result={}
+    for key,item in value.items():
+        if key in ('title','description','examples','example','$defs') or (key=='default' and item is None): continue
+        # Keys inside "properties" are field names, not schema metadata: a field
+        # called "title" or "description" must still be compared.
+        result[key]={name:normalized(field,definitions,seen) for name,field in item.items()} if key=='properties' and isinstance(item,dict) else normalized(item,definitions,seen)
+    return result
 def expected_schema(name,array=False):
     model=getattr(models,name)
     definition=model.model_json_schema()
