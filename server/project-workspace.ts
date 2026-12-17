@@ -54,6 +54,18 @@ function databaseInfo(specification?: MasterSpecification): GeneratedDatabaseInf
   };
 }
 
+/**
+ * Whether App.tsx default-exports its App component in any of the usual forms:
+ * `export default function App`, `const App = ...; export default App;` or
+ * `export { App as default }`. The compiler and runtime checks prove it works;
+ * this check must not reject valid source over which form was used.
+ */
+export function exportsDefaultApp(source: string): boolean {
+  return /export\s+default\s+(?:async\s+)?(?:function|class)\s+App\b/.test(source)
+    || (/export\s+default\s+App\s*(?:;|$)/m.test(source) && /\b(?:const|let|var|function|class)\s+App\b/.test(source))
+    || /export\s*\{[^}]*\bApp\s+as\s+default\b[^}]*\}/.test(source);
+}
+
 function validateStoredProject(files: GeneratedFile[]): ValidationCheck[] {
   const byPath = new Map(files.map((file) => [file.path, file]));
   const css = byPath.get("frontend/src/styles.css")?.content ?? "";
@@ -64,7 +76,7 @@ function validateStoredProject(files: GeneratedFile[]): ValidationCheck[] {
   const definitions: Array<[string, boolean, string]> = [
     ["Safe project paths", files.length > 0 && files.every((file) => safePath(file.path) === file.path), `${files.length} stored paths inspected.`],
     ["Package configuration", byPath.has("package.json"), "package.json is present."],
-    ["Frontend source", app.includes("export default function App") && byPath.has("frontend/src/main.tsx"), "React entrypoint and App component are present."],
+    ["Frontend source", exportsDefaultApp(app) && byPath.has("frontend/src/main.tsx"), "React entrypoint and App component are present."],
     ["Frontend styles", Boolean(css) && openBraces === closeBraces, `${openBraces} opening and ${closeBraces} closing CSS braces.`],
     ["Professional preview source", /^\s*<!doctype html>/i.test(preview) && /<\/html>/i.test(preview) && hasGeneratedFrontendMarker(preview) && /<(?:header|nav)[\s>]/i.test(preview), "Stored preview is a complete professional application document with responsive navigation."],
     ["Backend source", (byPath.has("backend/app/main.py") && byPath.has("backend/app/schemas/contracts.py")) || (byPath.has("backend/src/index.ts") && byPath.has("backend/src/api/contracts.ts")), "FastAPI or legacy typed backend entrypoint and contracts are present."],

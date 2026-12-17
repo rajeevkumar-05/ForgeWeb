@@ -275,3 +275,14 @@ test("a canonical-contract mismatch that names no file targets the contract and 
   assert.deepEqual(affectedPaths(evidence, files as never), ["backend/app/schemas/contracts.py", "backend/app/api/routes.py"]);
   assert.match(repairPrompt({ name: "Isolated frontend and backend verification", status: "failed", evidence } as never, [], 1, 3), /import those models from app\.schemas\.generated_contracts/);
 });
+
+test("the export check accepts every standard way App.tsx default-exports App", async () => {
+  const { exportsDefaultApp } = await import("../project-workspace.ts");
+  assert.ok(exportsDefaultApp("export default function App() { return null; }"));
+  assert.ok(exportsDefaultApp("import React from 'react';\nexport const App: React.FC = () => {\n  return null;\n};\nexport default App;\n"), "the form the live Gemini build used");
+  assert.ok(exportsDefaultApp("const App = () => null;\nexport { App as default };"));
+  assert.ok(exportsDefaultApp("export default class App extends React.Component {}"));
+  assert.ok(!exportsDefaultApp("export const App = () => null;"), "a named export alone has no default");
+  assert.ok(!exportsDefaultApp("export default Shell;"), "a different default export is not App");
+  assert.ok(!exportsDefaultApp("export default App;"), "a default export of an undeclared App is rejected");
+});
