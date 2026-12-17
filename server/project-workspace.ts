@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path';
 import {sourceValidation,versionSourceHash} from './version-validation.ts';
 import type {ApplicationGenerationProvider} from './providers/generation-provider.ts';
 import {applyEditPatch} from './generation/project-edit.ts';
+import {selectEditContext} from './generation/edit-context.ts';
 import { crudSourceCheck, verifyCrudFiles } from './crud/application.ts';
 import { affectedPaths, repairPrompt } from './generation/repair-loop.ts';
 import { emptyUsage, withUsage, type UsageTotals } from './providers/usage.ts';
@@ -452,6 +453,11 @@ export class ProjectWorkspaceService {
     if(this.editLocks.has(projectId)||this.validationLocks.has(projectId))throw new ApiError(409,'EDIT_BUSY','An edit or validation is already running for this project.');
     this.editLocks.add(projectId);try{return await this.performEdit(projectId,promptValue);}finally{this.editLocks.delete(projectId);}
   }
+  /** Source for an AI edit: the Graphify index when it is ready, otherwise static selection (see selectEditContext). */
+  private async editContext(projectId:string,versionId:string,files:GeneratedFile[],prompt:string){
+    const graph=await this.graphify.ensure(projectId,versionId,files);
+    return {status:graph.status,...selectEditContext(files,prompt,graph.status==='ready'?graph:undefined)};
+  }
   private async performEdit(projectId:string,promptValue:unknown):Promise<EditResult>{
     const prompt = assertPrompt(promptValue);
     const workspace = await this.getReady(projectId);
@@ -459,7 +465,7 @@ export class ProjectWorkspaceService {
     if (workspace.specification?.crud) throw new ApiError(422, 'CRUD_EDIT_UNSUPPORTED', 'Define changed collections in a new CRUD prompt. This version retains its approved data contract.');
     const originalHash=versionSourceHash(workspace.files),originalVersion=workspace.currentVersion.id;
     if(this.editor?.edit&&!this.compiler)throw new ApiError(503,'EDIT_VALIDATOR_UNAVAILABLE','The isolated compiler must be available before AI edits can run. No provider request was made.');
-    const context=await this.graphify.context(projectId,workspace.currentVersion.id,workspace.files,prompt);
+    const context=await this.editContext(projectId,workspace.currentVersion.id,workspace.files,prompt);
     const usage=emptyUsage();
     const ai=Boolean(this.editor?.edit&&workspace.specification);
     const requirementIds=workspace.specification?.requirements.map(r=>r.id)??[];
@@ -488,7 +494,7 @@ export class ProjectWorkspaceService {
       try{
         const paths=[...new Set([...affectedPaths(failed.evidence,candidate.files),...candidate.modifiedFiles])].slice(0,8);
         const repairRequest=`${repairPrompt(failed,paths,attempt,EDIT_REPAIR_ATTEMPTS)}\n\nOriginal change request: ${prompt}`;
-        const repairContext:import('./generation/project-edit.ts').EditContext=await this.graphify.context(projectId,`edit-repair-${originalVersion}-${attempt}`,candidate.files,`${repairRequest}\n${paths.join(' ')}`);
+        const repairContext:import('./generation/project-edit.ts').EditContext=await this.editContext(projectId,`edit-repair-${originalVersion}-${attempt}`,candidate.files,`${repairRequest}\n${paths.join(' ')}`);
         const repaired=applyEditPatch(candidate.files,await callEditor({prompt:repairRequest,files:candidate.files,context:repairContext}),requirementIds);
         const merged={files:repaired.files,modifiedFiles:[...new Set([...candidate.modifiedFiles,...repaired.modifiedFiles])]};
         guard(merged);

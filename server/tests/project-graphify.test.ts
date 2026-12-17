@@ -7,6 +7,7 @@ import {ProjectGraphify,graphifySources,graphifyHash} from '../project-graphify.
 import {digest} from '../lib.ts';
 import {JsonStore} from '../store.ts';
 import {BuildWorkflow} from '../workflow.ts';
+import {EDIT_CONTEXT_CHARACTERS} from '../generation/edit-context.ts';
 const file=(path:string,content='export function menu() {}')=>({path,content,digest:digest(content),requirementIds:[]});
 
 test('explicit backend paths take priority over unrelated graph matches within the same context cap',async()=>{const dir=await mkdtemp(join(tmpdir(),'graph-target-'));const previous=process.env.FORGEWEB_GRAPHIFY_ENABLED;process.env.FORGEWEB_GRAPHIFY_ENABLED='false';try{const graph=new ProjectGraphify(dir);const files=[file('frontend/src/App.tsx','x'.repeat(15000)),file('backend/app/repositories/application_repository.py','repository source'),file('backend/app/services/application_service.py','service source')];const context=await graph.context('p','v',files,'Repair backend/app/repositories/application_repository.py and backend/app/services/application_service.py.');assert.deepEqual(context.paths,['backend/app/repositories/application_repository.py','backend/app/services/application_service.py']);assert.ok(context.characters<=12000);}finally{if(previous===undefined)delete process.env.FORGEWEB_GRAPHIFY_ENABLED;else process.env.FORGEWEB_GRAPHIFY_ENABLED=previous;await rm(dir,{recursive:true,force:true});}});
@@ -57,7 +58,7 @@ test('generation, opening an older version, edit and restore all request local i
     const wait=async(status:string)=>{for(let i=0;i<2000;i++){const build=workflow.get(created.id);if(build.status===status)return;if(build.status==='failed')throw new Error(build.error?.message);await new Promise(r=>setTimeout(r,5));}throw new Error('Workflow timeout');};
     await wait('awaiting_confirmation');assert.equal(indexed.length,0);await workflow.confirm(created.id);await wait('completed');
     const first=await workflow.workspace.getReady(created.projectId);assert.ok(indexed.includes(first.currentVersion!.id));
-    const edit=await workflow.workspace.edit(created.projectId,'Change the background color to light cream.');assert.notEqual(edit.workspace.currentVersion!.id,first.currentVersion!.id);assert.ok(indexed.includes(edit.workspace.currentVersion!.id));assert.ok(edit.editContext!.characters<=12000);
+    const edit=await workflow.workspace.edit(created.projectId,'Change the background color to light cream.');assert.notEqual(edit.workspace.currentVersion!.id,first.currentVersion!.id);assert.ok(indexed.includes(edit.workspace.currentVersion!.id));assert.ok(edit.editContext!.characters>0&&edit.editContext!.characters<=EDIT_CONTEXT_CHARACTERS);
     const restored=await workflow.workspace.restore(created.projectId,first.currentVersion!.id);assert.equal(restored.currentVersion!.id,first.currentVersion!.id);assert.equal(restored.graphify!.status,'ready');
   }finally{await rm(directory,{recursive:true,force:true});}
 });
