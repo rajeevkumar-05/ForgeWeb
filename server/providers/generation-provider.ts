@@ -175,6 +175,16 @@ type GeminiResponse = { usageMetadata?: {promptTokenCount?:number;candidatesToke
 type ChatCompletionResponse = { usage?: { prompt_tokens?: number; completion_tokens?: number }; choices?: Array<{ finish_reason?: string; message?: { content?: string | null } }> };
 const groqPacers = new Map<string, RequestPacer>();
 
+/**
+ * Gemini counts thinking tokens against maxOutputTokens and bills a response that
+ * stops at the cap in full; the truncation retry then pays for the whole file again
+ * at double the cap. Staged single files therefore start at that doubled cap. It is
+ * a ceiling, not a target: only generated tokens are billed, and outputTokenCap still
+ * clamps every request to what remains of the build budget.
+ */
+const GEMINI_MAX_OUTPUT_TOKENS = 16_000;
+const geminiStagedFileCap = (budget: number): number => Math.min(budget * 2, GEMINI_MAX_OUTPUT_TOKENS);
+
 export class GeminiGenerationProvider implements ApplicationGenerationProvider {
   edit(specification:MasterSpecification,request:EditRequest):Promise<EditPatch>{return this.request(editPrompt(specification,request),editSchema,4800,'edit');}
   readonly id = "google-gemini" as const;
@@ -283,7 +293,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       // canonical shared/application-schema.json, ForgeWeb derives the TypeScript and
       // Pydantic bindings from it deterministically, then each frontend file is
       // requested on its own with only its dependency signatures as context.
-      const manifest = await generateFrontendPages(specification, (prompt, path, budget) => this.request<ProviderManifest>(prompt, singleFileSchema(path), budget, path === 'shared/application-schema.json' ? 'planning' : 'frontend'), this.evidence!, onProgress, checkpoint);
+      const manifest = await generateFrontendPages(specification, (prompt, path, budget) => this.request<ProviderManifest>(prompt, singleFileSchema(path), geminiStagedFileCap(budget), path === 'shared/application-schema.json' ? 'planning' : 'frontend'), this.evidence!, onProgress, checkpoint);
       const issues = frontendSourceIssues(manifest.files);
       if (issues.length) throw new ApiError(422, 'MODEL_FRONTEND_INTERACTIONS_INVALID', issues.join('; '));
       return manifest;
@@ -340,7 +350,10 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       return await this.requestOnce<T>(prompt, schema, maxOutputTokens, task);
     } catch (error) {
       if (!(error instanceof ApiError) || !["GEMINI_INVALID_JSON", "GEMINI_TRUNCATED"].includes(error.code)) throw error;
-      return this.requestOnce<T>(`${prompt}\n\nThe previous response was incomplete or invalid JSON. Return a complete, concise JSON object matching the schema. Escape source strings correctly. No markdown fences or commentary.`, schema, Math.min(maxOutputTokens * 2, 16_000), 'repair');
+      const retryCap = Math.min(maxOutputTokens * 2, GEMINI_MAX_OUTPUT_TOKENS);
+      // Repeating a truncated request at the same cap would be billed again and stop at the same limit.
+      if (error.code === "GEMINI_TRUNCATED" && retryCap <= maxOutputTokens) throw new ApiError(error.status, error.code, `${error.message} The ${maxOutputTokens}-token ceiling was already used, so the request was not repeated; saved files are kept and the build can be resumed.`);
+      return this.requestOnce<T>(`${prompt}\n\nThe previous response was incomplete or invalid JSON. Return a complete, concise JSON object matching the schema. Escape source strings correctly. No markdown fences or commentary.`, schema, retryCap, 'repair');
     }
   }
 

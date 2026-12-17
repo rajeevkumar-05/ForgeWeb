@@ -163,6 +163,43 @@ test("per-request output caps are clamped to the remaining build budget and the 
   assert.equal(sentCaps.length, 2, "refused requests never reach the network");
 });
 
+test("staged Gemini files start at the cap the truncation retry used, never repeat a truncation at the ceiling, and stay inside the build budget", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "gemini-caps-"));
+  try {
+    const spec = await fullSpecification();
+    const content = (path: string) => path === "shared/application-schema.json" ? JSON.stringify(applicationSchemaFixture)
+      : path === "frontend/preview.html" ? '<!doctype html><html><body><header>Cafe Fixture</header><main><button data-action="open">Open</button></main><script>document.body.dataset.ready="1"</script></body></html>'
+      : path === "package.json" ? '{"devDependencies":{"vite":"8.2.4"}}'
+      : path === "frontend/src/lib/api.ts" ? 'import { contractRoute1 } from "./contracts";\nexport const listItems = () => contractRoute1({}, undefined);\n'
+      : path.endsWith(".tsx") ? "export default function View(){return <main>Test</main>}" : path.endsWith(".ts") ? "export const value=1;" : "fixture";
+    const sent: Array<{ path: string; cap: number }> = [];
+    let truncatePreview = false;
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string);
+      const path = body.generationConfig.responseJsonSchema.properties.files.items.properties.path.enum[0] as string;
+      sent.push({ path, cap: body.generationConfig.maxOutputTokens });
+      if (truncatePreview && path === "frontend/preview.html") return geminiReply({ files: [] }, { promptTokenCount: 200, candidatesTokenCount: 15_900, thoughtsTokenCount: 100 }, "MAX_TOKENS");
+      return geminiReply({ files: [{ path, content: content(path), requirementIds: ["REQ-001"] }] });
+    });
+    const provider = () => new GeminiGenerationProvider("key", "gemini-3.8-flash", new GenerationEvidence(dir), { staged: true });
+
+    await provider().generateFrontendManifest(spec);
+    assert.equal(sent.length, 11, "one request per file; nothing was repeated");
+    assert.deepEqual(sent.filter(({ path }) => path !== "frontend/preview.html").map(({ cap }) => cap), Array(10).fill(12_000), "schema and source files: 2 × 6,000");
+    assert.deepEqual(sent.filter(({ path }) => path === "frontend/preview.html").map(({ cap }) => cap), [16_000], "preview: 2 × 8,000");
+
+    // A truncation at the 16,000 ceiling is billed once and stops; it is not sent again at the same cap.
+    sent.length = 0; truncatePreview = true;
+    await assert.rejects(provider().generateFrontendManifest({ ...spec, prompt: `${spec.prompt} (truncated preview)` }), (error: ApiError) => { assert.equal(error.code, "GEMINI_TRUNCATED"); assert.match(error.message, /not repeated/); return true; });
+    assert.deepEqual(sent.filter(({ path }) => path === "frontend/preview.html").map(({ cap }) => cap), [16_000]);
+
+    // The per-build clamp still applies to the larger caps.
+    sent.length = 0; truncatePreview = false;
+    await withUsage(emptyUsage(), () => provider().generateFrontendManifest({ ...spec, prompt: `${spec.prompt} (clamped)` }), undefined, 10_000, 0);
+    assert.equal(sent[0].cap, 10_000, "the first request is clamped to the 10,000 tokens left in the build");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("gemini-3.8-flash cost estimates follow the published price change and unknown models are not guessed", () => {
   assert.deepEqual(priceFor("gemini-3.8-flash", new Date("2026-12-03T12:00:00Z")), { input: 0.75, output: 3.75 });
   assert.deepEqual(priceFor("gemini-3.8-flash", new Date("2027-01-02T00:00:00Z")), { input: 1.5, output: 7.5 });
