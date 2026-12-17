@@ -1,56 +1,63 @@
 # ForgeWeb handoff
-
 Update this file at the end of every session. Put no secrets in it.
 
 ## Status
-
 | Phase | State |
 |---|---|
-| 1. Offline fixes | Not started |
+| 1. Offline fixes | Done 2026-12-17 (commits `f3330f3`..`79353b3`) |
 | 2. One paid Gemini build | Not started, needs the user's "go" |
 | 3. Verify the generated app | Not started, needs a validated build |
 
 Working: prompt routing, key and error handling, token budgets, resumable checkpoints, Visual Code Map, and the built-in CRUD builder (tested end to end).
 
-Last full test run: 306 tests, 301 pass, 4 skipped (need Docker), 1 fails because WSL Python has no FastAPI.
+Last full test run (2026-12-17, after Phase 1): 319 tests, 312 pass, 5 skipped (need Docker), 1 fails because WSL Python has no FastAPI. `concurrent SQLite transactions allocate unique IDs` also fails intermittently with `database is locked`; this already happened twice on the unchanged baseline, so it is a pre-existing flake, not a Phase 1 regression. With `FORGEWEB_RUN_CONTAINER_TESTS=1` all 5 Docker tests pass.
 
-No Gemini-generated app has passed full validation yet. The only live build (27 calls to generate every file, 35 in total, about $0.68) failed with `Response model disagrees with canonical binding: /api/tasks`: `contracts.py` redeclared `TaskResponse` instead of importing it from `generated_contracts.py`. A fix passes mocked tests but is unproven live. That build's files are lost and cannot be resumed.
+No Gemini-generated app has passed full validation yet. The only live build (27 calls to generate every file, 35 in total, about $0.68) failed with `Response model disagrees with canonical binding: /api/tasks`: `contracts.py` redeclared `TaskResponse` instead of importing it from `generated_contracts.py`. That is now rejected when `contracts.py` is generated (mocked tests only, unproven live). That build's files are lost and cannot be resumed. Its diagnostics are not in `.forgeweb-data` either; only test fixtures are there.
 
-## Phase 1: offline, no Gemini calls
+## Phase 1: offline, no Gemini calls (done)
+No Gemini request was made. Every result below is from mocked tests or offline Docker runs.
 
-1. Run typecheck, tests and build. Record the baseline here.
-2. Investigate wasted output tokens. In the live run several frontend calls used about 5,986 output tokens and two preview calls about 7,986, just under the 6,000 and 8,000 caps in `server/generation/page-generation.ts`. They were probably truncated, billed, then repeated. Confirm from the code, then fix it, for example with higher caps. Keep the per-build budget clamp.
-3. Page filenames come out mangled, such as `Page1_DashboardOverviewsrcpagesDashboardPagets.tsx`, because the planner puts file paths in page names. Clean the names safely.
-4. The progress counter shows "15/12" because schema files are not in the total.
-5. Repair attempts 2 and 3 did not fix the contract error. Check that a repair which changes nothing is reported clearly and does not waste a paid call.
-6. Look for other ways generated files could break the canonical schema, and catch them when each file is generated instead of at the end.
+1. Baseline before changes: typecheck and build pass; 306 tests, 301 pass, 4 skipped, 1 fails (FastAPI). Same as the earlier record.
+2. Wasted output tokens (`f3330f3`). Cause: staged files were sent at 6,000 output tokens (8,000 for preview). Thinking counts against that cap. A file that needed more stopped at `MAX_TOKENS`, was billed in full, then `GeminiGenerationProvider.request()` sent the whole prompt again at double the cap. Fix: Gemini staged files now start at that doubled cap (12,000; 16,000 for preview). A truncation at the 16,000 ceiling is not repeated at the same cap; the build stops as resumable. The per-build clamp (`outputTokenCap`) still applies. Sol's page budgets are unchanged. Test: `gemini-pipeline.test.ts` "staged Gemini files start at the cap...".
+3. Mangled page names (`fed143b`). Source and route paths in planner page names are stripped before the name is reduced to letters and digits, e.g. `Dashboard Overview (src/pages/DashboardPage.tsx)` gives `Page1_DashboardOverview.tsx`. Plain names keep their old paths, so saved checkpoints still match. Test: `page-generation.test.ts`.
+4. "15/12" counter (`1aea94e`). `files.length` also counted the schema and its two bindings. The counter now uses the position in the stage's own path list. Test: `page-generation.test.ts`.
+5. Repairs that change nothing (`fe4036b`). Cause: when a repair patch could not be applied (needs_context, stale or invalid), the loop sent the same evidence and source again for attempts 2 and 3. That fits the live run, where the old evidence named no file. Now an unchanged attempt ends the loop; the record says the remaining attempts were not sent, and the build stays resumable. A repair that changed files but left the same failure is recorded as `failed` (was `repaired`), and the next attempt is told its previous change did not fix it. Follow-up edit repairs stop the same way and say so in the error. Tests: `reliability.test.ts`.
+6. Other canonical-schema breaks (`79353b3`). The final verifier also fails when `routes.py` uses a different path or path-parameter name, the wrong success status, a non-canonical or missing response model, or an untyped body, or when `main.py` mounts the router under the wrong prefix. `server/generation/route-contract-check.ts` is a static AST check run when `routes.py` and `main.py` are generated. Gemini then retries only that file with the exact reason. It also rejects rebinding or aliasing a canonical model name in any backend module. Constructs it cannot resolve (computed paths, `add_api_route`, unknown types) are not judged, to avoid paid retries on guesses. Repairs and edits can no longer rewrite `frontend/src/lib/contracts.ts` or `backend/app/schemas/generated_contracts.py` in a schema-first project. Tests: `route-contract-check.test.ts`, including a Docker test that confirms each rule matches a real verifier failure.
 
-Add a focused mocked test for each fix. Then stop, report, and estimate the cost of Phase 2.
+## Open problems
+- None of the Phase 1 fixes has run against real Gemini output.
+- Gemini backend files keep a fixed 4,096-token cap with no truncation retry. A truncated backend file stops the build (resumable). It did not happen in the live run.
+- Frontend files may still declare their own DTOs with canonical names. TypeScript in the Docker verifier catches incompatible ones only at the end.
+- The `database is locked` test flake (see above) is unfixed.
+- `README.md` still says Gemini backend files use 2,048 output tokens; the code uses 4,096.
 
 ## Phase 2: one paid build, only after the user says "go"
-
-- Confirm Docker is running and that the `node:22-bookworm-slim` and `python:3.12-slim` images and the `forgeweb-runtime-*` volumes exist.
+- Confirm Docker is running and that the `node:22-bookworm-slim` and `python:3.12-slim` images and the `forgeweb-runtime-*` volumes exist. On 2026-12-17 Docker 29.9.3, `python:3.12-slim` and both volumes were present.
 - Limits for the build: 350,000 input and 170,000 output tokens.
 - Back up `.forgeweb-data` outside the repository after each stage. Record the build ID and backup location here.
 - If it fails: stop, find the cause, fix it offline with a test, then ask before resuming. Resume the same build; do not start a new one.
 
-Start the server:
+Cost estimate (Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3.75 per 1M output including thinking, until 2026-12-31; both double from 2027-01-01):
+- Input, first pass: about 78,000 tokens for the 13 frontend calls (measured prompt bytes / 4, task-app spec, 4 pages). Add about 25,000 for 5 backend calls and about 4,000 for the plan. Total 105,000–140,000, about $0.08–0.11.
+- Output, first pass: about 60,000 frontend (pages 6,000–12,000 each, as the live truncations showed; preview over 8,000), 15,000–20,000 backend and 3,000 plan. Total 75,000–85,000, about $0.28–0.32.
+- Likely extras: 2–4 single-file retries at about $0.03 each, and at most 3 validation repairs at about $0.03 each.
+- Expected total: about $0.40–0.65. Hard ceiling from the limits: 350,000 × $0.75/M + 170,000 × $3.75/M = $0.90. Run after 2027-01-01 and both figures double (expected $0.80–1.30, ceiling $1.80).
 
+Start the server:
 ```powershell
 $env:FORGEWEB_PYTHON_EXECUTABLE='wsl.exe -d Ubuntu --exec python3'; $env:FORGEWEB_MAX_OUTPUT_TOKENS_PER_BUILD='170000'; $env:FORGEWEB_MAX_INPUT_TOKENS_PER_BUILD='350000'; $env:FORGEWEB_GENERATION_DIAGNOSTICS='true'; $env:FORGEWEB_API_PORT='8799'; node --use-system-ca --experimental-strip-types server/index.ts
 ```
 
 Build prompt:
-
 > Build a task management application with a React and TypeScript frontend, a Python FastAPI backend and SQLite database. Users should be able to create, view, update and delete tasks. Include a clean dashboard, task status filters and responsive layout. Connect all frontend operations to real backend endpoints and persist task data.
 
 ## Phase 3: verify the generated app
-
 - Live preview: create, edit, filter and delete tasks in the browser, then restart and confirm the data is still there.
 - Visual Code Map: frontend, backend and shared files appear, search works, Open in Files opens the right file, and the map matches the current version.
 - Database, Versions, Restore and ZIP export work, and the ZIP contains no secrets.
 - Ask before testing one small paid follow-up edit, such as "Add CSV export". It should change only the relevant files.
 
 ## Session log
-
 Add newest first: date, phase, changes, test results, next step.
+
+- 2026-12-17, Phase 1. Fixed items 2–6 as listed above, one commit each, pushed to `forgeweb/main`. No Gemini calls; one fetch of Google's public pricing page. Tests: 319, 312 pass, 5 skipped, 1 known FastAPI failure, plus the intermittent SQLite lock flake; typecheck and build pass; all 5 Docker tests pass with `FORGEWEB_RUN_CONTAINER_TESTS=1`. Next: Phase 2, only after the user says "go", ideally before 2027-01-01 while current prices apply.
