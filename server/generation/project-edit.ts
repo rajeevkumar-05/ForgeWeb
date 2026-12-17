@@ -4,10 +4,12 @@ export type EditContext={paths:string[];snippets:Array<{path:string;content:stri
 export type EditRequest={prompt:string;files:GeneratedFile[];context:EditContext};
 export type EditPatch={status:'edited'|'needs_context';message:string;edits:Array<{path:string;before:string;after:string}>};
 export const editSchema={type:'object',properties:{status:{type:'string',enum:['edited','needs_context']},message:{type:'string'},edits:{type:'array',items:{type:'object',properties:{path:{type:'string'},before:{type:'string'},after:{type:'string'}},required:['path','before','after'],additionalProperties:false}}},required:['status','message','edits'],additionalProperties:false};
+const CANONICAL_BINDINGS=['frontend/src/lib/contracts.ts','backend/app/schemas/generated_contracts.py'];
 const editable=(path:string)=>/^(frontend\/src\/[\w/.-]+\.(?:tsx?|jsx?|css)|frontend\/preview\.html|backend\/(?:app|tests)\/[\w/.-]+\.py|shared\/api-contract\.json|INTERACTIONS\.md)$/.test(path)&&!path.split('/').some(part=>part==='..'||part==='node_modules'||part.startsWith('.'));
 export function editPrompt(spec:MasterSpecification,request:EditRequest):string{
  return ['Edit the existing customer application, not ForgeWeb. Implement the requested behavior; never substitute a restyled template. Preserve unrelated behavior, API boundaries, authentication and persistent data. Do not claim tests passed.',
  'Return exact string replacements in edits. For an existing file, before must match exactly once in its current source. Empty before is permitted ONLY to create a new source file. No file deletions, environment/credential files, database files or package/toolchain changes. Use only supplied source; if it is insufficient, return needs_context with an explanation and no edits. Return edited only for actual behavioral/source changes, never empty or no-op edits. Keep changes small and contract-matched across React and FastAPI. Update the self-contained preview when its UI changes.',
+ ...(request.files.some(f=>f.path==='shared/application-schema.json')?[`Never edit ${CANONICAL_BINDINGS.join(' or ')}: they are generated from shared/application-schema.json. Fix the files that import them.`]:[]),
  JSON.stringify({product:spec.productName,request:request.prompt,requirements:spec.requirements.map(r=>({id:r.id,title:r.title})),apiRoutes:spec.architecture.backend.routes,files:request.files.map(f=>({path:f.path,digest:f.digest,characters:f.content.length})),source:request.context.snippets})].join('\n\n');
 }
 export function applyEditPatch(files:GeneratedFile[],raw:unknown,requirementIds:string[]):{files:GeneratedFile[];modifiedFiles:string[]}{
@@ -19,6 +21,9 @@ export function applyEditPatch(files:GeneratedFile[],raw:unknown,requirementIds:
  for(const operation of patch.edits){
   if(!operation||typeof operation.path!=='string'||typeof operation.before!=='string'||typeof operation.after!=='string'||safePath(operation.path)!==operation.path||!editable(operation.path))throw new ApiError(422,'EDIT_INVALID_PATCH','The editor targeted an unsafe or unsupported file.');
   bytes+=Buffer.byteLength(operation.before)+Buffer.byteLength(operation.after);if(bytes>180000)throw new ApiError(422,'EDIT_INVALID_PATCH','The edit exceeds the supported patch size.');
+  // The bindings are derived from shared/application-schema.json. An edited binding could
+  // make the backend agree with itself instead of the schema, so it is refused here.
+  if(CANONICAL_BINDINGS.includes(operation.path)&&files.some(f=>f.path==='shared/application-schema.json'))throw new ApiError(422,'EDIT_INVALID_PATCH',`${operation.path} is generated from shared/application-schema.json and cannot be edited; change the files that import it instead.`);
   const file=candidate.find(f=>f.path===operation.path);
   if(file){if(!operation.before||operation.before===operation.after||file.content.split(operation.before).length!==2)throw new ApiError(422,'EDIT_STALE_PATCH','The replacement is ambiguous, stale or unchanged; no files changed.');file.content=file.content.replace(operation.before,()=>operation.after);if(!file.content.trim())throw new ApiError(422,'EDIT_INVALID_PATCH','Removing whole source files is not supported.');file.digest=digest(file.content);}
   else{if(operation.before||!operation.after.trim())throw new ApiError(422,'EDIT_INVALID_PATCH','New files must have empty before and nonempty source.');candidate.push({path:operation.path,content:operation.after,digest:digest(operation.after),requirementIds});}

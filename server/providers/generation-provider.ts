@@ -19,6 +19,7 @@ import { geminiApiKey, missingProviderMessage, sanitizeEnvironment, secretValues
 import { actionFor, CircuitBreaker, classifyApiError, classifyHttpFailure, ProviderError, retryAfterMs, type ProviderErrorKind } from "./errors.ts";
 import { assertWithinBudget, configureUsageLimits, outputTokenCap, recordModelCall } from "./usage.ts";
 import { canonicalModelRedefinitions } from "../generation/schema-binding-check.ts";
+import { backendContractIssues } from "../generation/route-contract-check.ts";
 import { DEFAULT_GEMINI_MODEL, geminiModelConfiguration, type GenerationTask, type TaskModels } from "./model-registry.ts";
 import { fetchWithRetry, networkFailureDetail, redactProviderDetail } from "./transport.ts";
 import { backendImplementationPrompt, FORGEWEB_MASTER_GENERATION_PROMPT, frontendImplementationPrompt, planningPrompt } from "../generation/master-prompt.ts";
@@ -236,6 +237,9 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     // redeclares one is rejected and retried once, like a syntax error.
     const canonicalModels = Object.keys(specification.implementationContext?.applicationSchema?.models ?? {});
     const files: ProviderManifest['files'] = [];
+    // The other ways a file breaks the canonical contract (rebound model names, wrong
+    // route paths, status codes, response or body models) get the same single retry.
+    const contractIssues = (file: ProviderManifest['files'][number]) => backendContractIssues(file.path, [...files, file], specification.implementationContext?.applicationSchema);
     for (const path of paths) {
       // Staged builds send only the signatures of already accepted files (bodies are
       // complete, not missing), so the context stays small as the backend grows.
@@ -250,7 +254,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       ].join('\n\n');
       const cacheKey = `gemini-plain-python-v2-low-thinking:${this.modelFor('backend')}:${digest(this.apiKey)}:${prompt}`;
       const cached = await this.evidence?.cachedFile(cacheKey);
-      if (cached?.path === path && !canonicalModelRedefinitions(cached.content, canonicalModels).length && (await validatePythonSyntax([{...cached,digest:digest(cached.content)}])).status === 'passed') {
+      if (cached?.path === path && !canonicalModelRedefinitions(cached.content, canonicalModels).length && (await validatePythonSyntax([{...cached,digest:digest(cached.content)}])).status === 'passed' && !(await contractIssues(cached)).length) {
         files.push(cached);
         await checkpoint?.([...files]);
         await onProgress?.(`Reusing syntax-checked Gemini backend ${files.length}/${paths.length}: ${path}. Runtime validation remains pending.`);
@@ -268,8 +272,10 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
         }
         const syntax = await validatePythonSyntax([{...file,digest:digest(file.content)}]);
         const duplicates = canonicalModelRedefinitions(file.content, canonicalModels);
+        const contract = syntax.status === 'passed' && !duplicates.length ? await contractIssues(file) : [];
         const check = syntax.status === 'passed' && duplicates.length
           ? { status: 'failed' as const, evidence: `${path} redefines canonical contract model(s) ${duplicates.join(', ')}. Import them from app.schemas.generated_contracts instead of declaring them; declare only models that are not in the canonical schema.` }
+          : contract.length ? { status: 'failed' as const, evidence: `${path} breaks the canonical API contract in shared/application-schema.json: ${contract.slice(0, 8).join('; ')}` }
           : syntax;
         if (check.status === 'passed') {
           files.push(file);
