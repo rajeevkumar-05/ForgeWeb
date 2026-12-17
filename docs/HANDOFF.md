@@ -5,14 +5,14 @@ Update this file at the end of every session. Put no secrets in it.
 | Phase | State |
 |---|---|
 | 1. Offline fixes | Done 2026-12-17 (commits `f3330f3`..`79353b3`) |
-| 2. One paid Gemini build | Not started, needs the user's "go" |
-| 3. Verify the generated app | Not started, needs a validated build |
+| 2. One paid Gemini build | Done 2026-12-17: build `build_f59d4a8d5bf146218efc` passed full validation, $0.40 |
+| 3. Verify the generated app | Done 2026-12-17, with open problems below |
 
 Working: prompt routing, key and error handling, token budgets, resumable checkpoints, Visual Code Map, and the built-in CRUD builder (tested end to end).
 
 Last full test run (2026-12-17, after Phase 1): 319 tests, 312 pass, 5 skipped (need Docker), 1 fails because WSL Python has no FastAPI. `concurrent SQLite transactions allocate unique IDs` also fails intermittently with `database is locked`; this already happened twice on the unchanged baseline, so it is a pre-existing flake, not a Phase 1 regression. With `FORGEWEB_RUN_CONTAINER_TESTS=1` all 5 Docker tests pass.
 
-No Gemini-generated app has passed full validation yet. The only live build (27 calls to generate every file, 35 in total, about $0.68) failed with `Response model disagrees with canonical binding: /api/tasks`: `contracts.py` redeclared `TaskResponse` instead of importing it from `generated_contracts.py`. That is now rejected when `contracts.py` is generated (mocked tests only, unproven live). That build's files are lost and cannot be resumed. Its diagnostics are not in `.forgeweb-data` either; only test fixtures are there.
+A Gemini-generated app now passes full validation: project `project_30e7c303dfc942e3a109` ("TaskPulse Flow"), version 1, 32 files, 25 Gemini calls, about $0.40. Its data is in `.forgeweb-data`, backed up outside the repository in `forgeweb-build-backups/1-proposal`, `2-generated` and `3-completed` (next to the project folder). An earlier live build (about $0.68) failed on a redeclared contract model and its files are lost.
 
 ## Phase 1: offline, no Gemini calls (done)
 No Gemini request was made. Every result below is from mocked tests or offline Docker runs.
@@ -25,7 +25,9 @@ No Gemini request was made. Every result below is from mocked tests or offline D
 6. Other canonical-schema breaks (`79353b3`). The final verifier also fails when `routes.py` uses a different path or path-parameter name, the wrong success status, a non-canonical or missing response model, or an untyped body, or when `main.py` mounts the router under the wrong prefix. `server/generation/route-contract-check.ts` is a static AST check run when `routes.py` and `main.py` are generated. Gemini then retries only that file with the exact reason. It also rejects rebinding or aliasing a canonical model name in any backend module. Constructs it cannot resolve (computed paths, `add_api_route`, unknown types) are not judged, to avoid paid retries on guesses. Repairs and edits can no longer rewrite `frontend/src/lib/contracts.ts` or `backend/app/schemas/generated_contracts.py` in a schema-first project. Tests: `route-contract-check.test.ts`, including a Docker test that confirms each rule matches a real verifier failure.
 
 ## Open problems
-- None of the Phase 1 fixes has run against real Gemini output.
+- Generated stylesheet does not cover later files' classes. `styles.css` is generated before the shell, pages and modal, which then invent their own class names: in the live app 24 of 27 classes in `Shell.tsx` and 39 of 44 in the task modal are undefined, so the top bar and task form render unstyled (they still work). Nothing checks class coverage. Fixing it needs a generation change plus a paid regeneration to verify.
+- The Database tab lists `users` and `categorys` tables that the generated task app does not use (they come from the generic persistent repository template).
+- The paid follow-up edit test (for example "Add CSV export") has not been run.
 - Gemini backend files keep a fixed 4,096-token cap with no truncation retry. A truncated backend file stops the build (resumable). It did not happen in the live run.
 - Frontend files may still declare their own DTOs with canonical names. TypeScript in the Docker verifier catches incompatible ones only at the end.
 - The `database is locked` test flake (see above) is unfixed.
@@ -57,7 +59,23 @@ Build prompt:
 - Database, Versions, Restore and ZIP export work, and the ZIP contains no secrets.
 - Ask before testing one small paid follow-up edit, such as "Add CSV export". It should change only the relevant files.
 
+## Phase 2 and 3 results (2026-12-17)
+Live run on gemini-3.8-flash: 25 calls, 156,844 input and 75,109 output tokens, about $0.40. Two ForgeWeb bugs stopped it, both fixed offline with tests and the same build resumed:
+1. `d05cf2b`: Gemini's schema omitted `assertions` on status-only steps (invalid input -> 422, deleted -> 404). A missing list is now treated as empty. Gemini's actual rejected schema validates with the fix.
+2. `9039c7a`: the verifier reported "Request model disagrees with canonical binding: /api/tasks" for a correct backend. FastAPI's OpenAPI omits `"default": null` on optional fields where Pydantic includes it; that is now ignored on both sides. The comparison also skipped fields named `title` and `description`; they are now compared. Reproduced and confirmed with offline Docker runs on the generated files.
+The resumed build reused every saved file and made no further Gemini calls. Docker validation: React compiled, backend tests passed, 8 of 8 routes, 17 value assertions, 30 negative checks, 4 restart reads.
+
+Phase 3 (no Gemini calls), verified on the live Docker preview (Vite, FastAPI and nginx containers):
+- Browser: created a task with the form (title, description, status, priority, due date), changed its status, filtered by status and keyword, deleted a task through its confirmation dialog. Dashboard counters updated each time; no console errors.
+- Backend: changes were saved in SQLite; invalid input returns 422; tasks survived stopping and restarting the containers.
+- ForgeWeb workspace (checked on a copy of the data with AI off): Visual Code Map shows 24 source files (12 frontend, 10 backend, 2 shared) and 22 inferred links including the frontend API client to `routes.py`; search works; selecting `routes.py` shows its connections; Open in Files opens it. Graphify is not installed, so no symbol links. Database, Versions and Preview tabs show the project.
+- Restore works. Export first failed: `f319896` fixes the export check, which required the literal text `export default function App` while Gemini wrote `export const App = ...; export default App;`. After the fix all 13 export checks pass and the ZIP holds the 32 project files, no `.env`, database or key.
+
+Tests after these fixes: 323, 322 pass, 1 known FastAPI failure, with `FORGEWEB_RUN_CONTAINER_TESTS=1` (Docker tests included). Typecheck and build pass.
+
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
+
+- 2026-12-17, Phases 2 and 3. Gemini build passed full validation after fixes `d05cf2b` and `9039c7a`; live app checked in the browser; export fixed in `f319896`. About $0.40 total. Next: fix stylesheet class coverage (needs a paid regeneration to verify) and, if wanted, the paid follow-up edit test.
 
 - 2026-12-17, Phase 1. Fixed items 2–6 as listed above, one commit each, pushed to `forgeweb/main`. No Gemini calls; one fetch of Google's public pricing page. Tests: 319, 312 pass, 5 skipped, 1 known FastAPI failure, plus the intermittent SQLite lock flake; typecheck and build pass; all 5 Docker tests pass with `FORGEWEB_RUN_CONTAINER_TESTS=1`. Next: Phase 2, only after the user says "go", ideally before 2027-01-01 while current prices apply.
