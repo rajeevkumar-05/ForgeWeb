@@ -940,14 +940,22 @@ export class BuildWorkflow {
       // affected files go to the editor; the build keeps its last generated files
       // if every attempt fails. Deterministic and CRUD builds are never sent to a model.
       const maxRepairs = this.options.maxRepairAttempts ?? 3;
+      let unfixed: string[] | undefined;
       for (let attempt = 1; attempt <= maxRepairs && checks.some((check) => check.status === 'failed') && !specification.crud && specification.generator?.mode !== 'deterministic' && this.generationProvider?.edit; attempt++) {
         const failed = checks.find((check) => check.status === 'failed')!;
         await this.store.mutate((database) => { database.builds[buildId].validationChecks = checks; });
         await this.stage(buildId, "validating", `${failed.name} failed. Targeted repair ${attempt}/${maxRepairs}: sending only the failing evidence and affected files.`);
-        const repaired = await this.repairOnce(buildId, specification, files, failed, attempt, maxRepairs, tasks.find((task) => task.role === "implementation")!);
-        if (!repaired) continue;
-        files = repaired;
+        const repaired = await this.repairOnce(buildId, specification, files, failed, attempt, maxRepairs, tasks.find((task) => task.role === "implementation")!, unfixed);
+        // No file changed, so another attempt would send the same evidence and source
+        // again. It is not paid for; the build fails as resumable instead.
+        if (!repaired) break;
+        files = repaired.files;
         ({ checks, execution } = await runChecks(files));
+        unfixed = checks.some((check) => check.status === 'failed' && check.name === failed.name && check.evidence === failed.evidence) ? repaired.modifiedFiles : undefined;
+        if (unfixed) await this.store.mutate((database) => {
+          const record = database.builds[buildId].repairs?.at(-1);
+          if (record?.attempt === attempt) Object.assign(record, { status: "failed", message: `Changed ${repaired.modifiedFiles.join(", ")}, but ${failed.name} still fails with the same evidence.` });
+        });
       }
       if(checks.some(check => check.status === 'failed')){
         await this.store.mutate(database=>{database.builds[buildId].validationChecks=checks;});
@@ -1005,10 +1013,10 @@ export class BuildWorkflow {
   }
 
   /** One targeted repair attempt. Returns the repaired files, or undefined when nothing safe changed. */
-  private async repairOnce(buildId: string, specification: MasterSpecification, files: GeneratedFile[], failed: ValidationCheck, attempt: number, maxAttempts: number, implementationTask: AgentTask): Promise<GeneratedFile[] | undefined> {
+  private async repairOnce(buildId: string, specification: MasterSpecification, files: GeneratedFile[], failed: ValidationCheck, attempt: number, maxAttempts: number, implementationTask: AgentTask, unfixed?: string[]): Promise<{ files: GeneratedFile[]; modifiedFiles: string[] } | undefined> {
     const provider = this.generationProvider!;
     const paths = affectedPaths(failed.evidence, files);
-    const prompt = repairPrompt(failed, paths, attempt, maxAttempts);
+    const prompt = repairPrompt(failed, paths, attempt, maxAttempts, unfixed);
     const record = async (status: RepairAttempt["status"], message: string, modifiedFiles: string[] = []) => {
       await this.store.mutate((database) => {
         const build = database.builds[buildId];
@@ -1022,11 +1030,12 @@ export class BuildWorkflow {
       enforceImplementationTask(implementationTask, candidate.files);
       await this.store.mutate((database) => { database.files[buildId] = candidate.files; database.builds[buildId].filePaths = candidate.files.map((file) => file.path); });
       await record("repaired", `Changed ${candidate.modifiedFiles.join(", ")}; re-running validation.`, candidate.modifiedFiles);
-      return candidate.files;
+      return candidate;
     } catch (error) {
-      // A spent budget stops repairs immediately; other failures use up this attempt only.
+      // A spent budget stops repairs immediately; any other failure leaves the files unchanged and ends the repair loop.
       if (error instanceof ApiError && error.code === "GENERATION_BUDGET_EXCEEDED") { await record("failed", error.message); throw error; }
-      await record("no_change", error instanceof Error ? error.message : "Repair failed.");
+      const remaining = maxAttempts - attempt;
+      await record("no_change", `${error instanceof Error ? error.message : "Repair failed."} No file changed.${remaining ? ` The remaining ${remaining} repair attempt(s) were not sent because they would repeat the same request.` : ""}`);
       return undefined;
     }
   }

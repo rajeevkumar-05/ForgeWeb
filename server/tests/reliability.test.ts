@@ -143,6 +143,53 @@ test('repair stops after three attempts, keeps generated files and never creates
   }finally{store.close();await rm(directory,{recursive:true,force:true});}
 });
 
+test('a build repair that changes nothing is reported and not paid for again',async()=>{
+  const {directory,store,buildId}=await approvedAiBuild();
+  try{
+    let edits=0;
+    const provider:ApplicationGenerationProvider={id:'openai',mode:'ai',model:'offline',async plan(){throw Error('Unexpected');},async generate(input){return generateDeterministicFiles(input);},async edit(){edits++;return {status:'needs_context',message:'routes.py is needed to fix the response model',edits:[]};}};
+    const workflow=new BuildWorkflow(store,0,provider);let executions=0;
+    workflow.workspace.setCompiler(async()=>{executions++;return {id:'verify',name:'Isolated frontend and backend verification',status:'failed',evidence:'AssertionError: Response model disagrees with canonical binding: /api/tasks'};});
+    await workflow.confirm(buildId);const failed=await wait(workflow,buildId,['completed','failed']);
+    assert.equal(failed.error?.code,'FULL_STACK_VERIFICATION_FAILED');
+    assert.equal(edits,1,'the unchanged request was not sent a second and third time');
+    assert.equal(executions,1,'nothing changed, so validation was not re-run');
+    assert.equal(failed.repairs?.length,1);assert.equal(failed.repairs?.[0].status,'no_change');
+    assert.match(failed.repairs![0].message,/routes\.py is needed.*No file changed\. The remaining 2 repair attempt\(s\) were not sent/);
+    assert.equal(failed.error?.resumable,true);
+  }finally{store.close();await rm(directory,{recursive:true,force:true});}
+});
+
+test('a build repair whose change leaves the same failure is reported as not fixed and the next attempt is told',async()=>{
+  const {directory,store,buildId}=await approvedAiBuild();
+  try{
+    const prompts:string[]=[];
+    const provider:ApplicationGenerationProvider={id:'openai',mode:'ai',model:'offline',async plan(){throw Error('Unexpected');},async generate(input){return generateDeterministicFiles(input);},async edit(_input,request){prompts.push(request.prompt);return previewPatch(request.files,`attempt-${prompts.length}`);}};
+    const workflow=new BuildWorkflow(store,0,provider,undefined,false,{maxRepairAttempts:2});
+    workflow.workspace.setCompiler(async()=>({id:'verify',name:'Isolated frontend and backend verification',status:'failed',evidence:'backend/app/main.py: still broken'}));
+    await workflow.confirm(buildId);const failed=await wait(workflow,buildId,['completed','failed']);
+    assert.deepEqual(failed.repairs?.map(repair=>repair.status),['failed','failed']);
+    assert.match(failed.repairs![0].message,/Changed frontend\/preview\.html, but Isolated frontend and backend verification still fails with the same evidence/);
+    assert.doesNotMatch(prompts[0],/previous repair attempt/);
+    assert.match(prompts[1],/The previous repair attempt changed frontend\/preview\.html, but this check still fails with exactly the same evidence/);
+  }finally{store.close();await rm(directory,{recursive:true,force:true});}
+});
+
+test('a follow-up edit repair that changes nothing is not repeated and the reason is reported',async()=>{
+  const {directory,store,buildId}=await approvedAiBuild();
+  try{
+    const requests:string[]=[];
+    const provider:ApplicationGenerationProvider={id:'openai',mode:'ai',model:'offline',async plan(){throw Error('Unexpected');},async generate(input){return generateDeterministicFiles(input);},async edit(_input,request){requests.push(request.prompt);return /Repair the generated application/.test(request.prompt)?{status:'needs_context',message:'Need the API module',edits:[]}:previewPatch(request.files,'first');}};
+    const workflow=new BuildWorkflow(store,0,provider,undefined,false,{maxRepairAttempts:0});
+    let editing=false;
+    workflow.workspace.setCompiler(async()=>({id:'verify',name:'Compiler',status:editing?'failed':'passed',evidence:'frontend/preview.html: compile error'}));
+    await workflow.confirm(buildId);const built=await wait(workflow,buildId,['completed','failed']);assert.equal(built.status,'completed',built.error?.message);
+    editing=true;
+    await assert.rejects(workflow.workspace.edit(built.projectId,'Change the hero headline to Welcome back.'),(error:Error&{code:string})=>{assert.equal(error.code,'EDIT_VALIDATION_FAILED');assert.match(error.message,/made no change \(Need the API module\); it was not repeated/);return true;});
+    assert.equal(requests.length,2,'the change request plus one repair; the unchanged repair was not sent again');
+  }finally{store.close();await rm(directory,{recursive:true,force:true});}
+});
+
 test('follow-up AI edits are repaired once, saved as a version and remembered as requirements',async()=>{
   const {directory,store,buildId}=await approvedAiBuild();
   try{

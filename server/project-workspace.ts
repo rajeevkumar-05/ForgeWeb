@@ -421,8 +421,9 @@ export class ProjectWorkspaceService {
     // Targeted repair of the AI edit itself: the failing evidence and the files the
     // edit touched go back to the editor (at most two more attempts). The previous
     // version stays current unless a repaired candidate passes every check.
+    let unchanged:string|undefined;
     for(let attempt=1;ai&&attempt<=EDIT_REPAIR_ATTEMPTS&&checks.some(item=>item.status==='failed');attempt++){
-      const failed=checks.find(item=>item.status==='failed')!;
+      const failed=checks.find(item=>item.status==='failed')!,previous=candidate;
       try{
         const paths=[...new Set([...affectedPaths(failed.evidence,candidate.files),...candidate.modifiedFiles])].slice(0,8);
         const repairRequest=`${repairPrompt(failed,paths,attempt,EDIT_REPAIR_ATTEMPTS)}\n\nOriginal change request: ${prompt}`;
@@ -432,11 +433,15 @@ export class ProjectWorkspaceService {
         guard(merged);
         candidate=merged;
         checks=await check(candidate.files);
-      }catch{ /* A repair that cannot be applied uses up this attempt; the original failure is reported. */ }
+      }catch(error){
+        // Another attempt would repeat the same paid request against the same checks.
+        if(candidate===previous)unchanged=error instanceof Error?error.message:'The repair could not be applied.';
+        break;
+      }
     }
     if (checks.some((check) => check.status === "failed")) {
       const failed=checks.find(item=>item.status==='failed')!;
-      throw new ApiError(422, "EDIT_VALIDATION_FAILED", `Changes could not be applied. Validation failed and your previous version is safe. ${failed.name}: ${failed.evidence.slice(0,400)}`);
+      throw new ApiError(422, "EDIT_VALIDATION_FAILED", `Changes could not be applied. Validation failed and your previous version is safe. ${failed.name}: ${failed.evidence.slice(0,400)}${unchanged?` The targeted repair made no change (${unchanged.slice(0,200)}); it was not repeated.`:''}`);
     }
     await this.store.mutate((database) => {
       const project = database.projects[projectId];
