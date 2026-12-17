@@ -41,15 +41,64 @@ export type EditResult = {
   usage?: UsageTotals;
 };
 
-function databaseInfo(specification?: MasterSpecification): GeneratedDatabaseInfo {
+/** Top-level arguments of the call whose argument list starts at `start`, or undefined if it does not close. */
+function callArguments(source: string, start: number): string[] | undefined {
+  const args: string[] = [];
+  let depth = 0, quote = "", current = "";
+  for (let index = start; index < source.length && index < start + 2000; index++) {
+    const char = source[index];
+    if (quote) { current += char; if (char === "\\") current += source[++index] ?? ""; else if (char === quote) quote = ""; continue; }
+    if (char === "'" || char === '"') quote = char;
+    else if ("([{".includes(char)) depth++;
+    else if (")]}".includes(char)) { if (depth === 0) return current.trim() ? [...args, current.trim()] : args; depth--; }
+    else if (char === "," && depth === 0) { args.push(current.trim()); current = ""; continue; }
+    current += char;
+  }
+  return undefined;
+}
+
+/**
+ * Collections the generated backend reads or writes through the supplied repository,
+ * which keeps every record in one SQLite `records` table keyed by collection.
+ * Only string literals and module-level string constants are resolved.
+ */
+export function repositoryCollections(files: Array<{ path: string; content: string }>): string[] {
+  const names = new Set<string>();
+  for (const file of files) {
+    if (!file.path.startsWith("backend/") || !file.path.endsWith(".py") || file.path === "backend/app/repositories/application_repository.py") continue;
+    const constants = new Map([...file.content.matchAll(/^([A-Za-z_]\w*)\s*(?::\s*str\s*)?=\s*(['"])([\w.-]+)\2\s*$/gm)].map((match) => [match[1], match[3]]));
+    const resolve = (argument?: string) => {
+      const value = argument?.replace(/^collection\s*=\s*/, "").trim() ?? "";
+      return value.match(/^(['"])([\w.-]+)\1$/)?.[2] ?? constants.get(value);
+    };
+    for (const match of file.content.matchAll(/([\w.]+)\.(list|get|save|delete)\(/g)) {
+      const args = callArguments(file.content, match.index + match[0].length);
+      if (!args) continue;
+      const keyword = args.find((argument) => /^collection\s*=/.test(argument));
+      // dict.get(key, default) looks like get(record_id, collection); only repository receivers count.
+      const positional = match[2] === "list" || match[2] === "save" ? args[0] : /(?:repository|repo|tx)$/i.test(match[1]) ? args[1] : undefined;
+      const name = resolve(keyword ?? (match[2] === "save" && args.length < 2 ? undefined : positional));
+      if (name && name !== "default") names.add(name);
+    }
+  }
+  return [...names];
+}
+
+function databaseInfo(specification?: MasterSpecification, files: Array<{ path: string; content: string }> = []): GeneratedDatabaseInfo {
   const entities = specification?.architecture?.data?.entities ?? specification?.entities ?? [];
+  // Planned entities are a guess; the collections the backend actually uses are not.
+  const collections = specification && !specification.crud ? repositoryCollections(files) : [];
+  const plural = (name: string) => /(?:s|x|z|ch|sh)$/.test(name) ? `${name}es` : /[^aeiou]y$/.test(name) ? `${name.slice(0, -1)}ies` : `${name}s`;
   return {
     engine: specification ? "SQLite" : "Not required",
-    schemaSource: "Approved master specification",
-    tables: specification?.crud?.resources.map(r => ({name:r.key,purpose:r.label + ' records.'})) ?? entities.map((entity) => ({
-      name: entity.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase() + "s",
+    schemaSource: collections.length ? "Generated backend source" : "Approved master specification",
+    tables: specification?.crud?.resources.map(r => ({name:r.key,purpose:r.label + ' records.'})) ?? (collections.length ? collections.map((name) => ({
+      name,
+      purpose: `Records the generated backend saves in the SQLite records table under collection "${name}".`,
+    })) : entities.map((entity) => ({
+      name: plural(entity.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase()),
       purpose: `${entity} records owned by the generated application.`,
-    })),
+    }))),
     separationNote: "This schema belongs to the generated application. ForgeWeb project versions and prompts remain in the separate ForgeWeb control-plane store.",
   };
 }
@@ -273,7 +322,7 @@ export class ProjectWorkspaceService {
       .sort((left, right) => right.versionNumber - left.versionNumber);
     const currentVersion = project.currentVersionId ? database.versions[project.currentVersionId] : undefined;
     const files = currentVersion ? database.versionFiles[currentVersion.id] ?? [] : project.currentBuildId ? database.files[project.currentBuildId] ?? [] : [];
-    return { project, specification, currentVersion, versions, files, database: databaseInfo(specification),editingMode:specification?.crud?'crud':this.editor?.edit?'ai':'local-style' };
+    return { project, specification, currentVersion, versions, files, database: databaseInfo(specification, files),editingMode:specification?.crud?'crud':this.editor?.edit?'ai':'local-style' };
   }
   /**
    * Visual Code Map for one version of one project. The version must belong to the
