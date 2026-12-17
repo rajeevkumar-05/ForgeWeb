@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GeminiGenerationProvider, FrontendDualGeminiBackendProvider, createGenerationProviderFromEnv } from '../providers/generation-provider.ts';
@@ -50,6 +50,16 @@ for(const recover of [true,false]){
     assert.equal(calls,recover?6:2);
   });
 }
+
+test('README states the per-file output cap that Gemini backend requests actually send',async(t)=>{
+  const readme=await readFile(new URL('../../README.md',import.meta.url),'utf8');
+  const stated=readme.match(/Gemini now requests five separate plain-source Python files at ([\d,]+) output tokens per file/)?.[1];
+  assert.ok(stated,'README describes the Gemini backend per-file cap');
+  const sent:number[]=[];
+  t.mock.method(globalThis,'fetch',async(_url:string,init:RequestInit)=>{sent.push(JSON.parse(init.body as string).generationConfig.maxOutputTokens);return response(paths[0],'x=','MAX_TOKENS');});
+  await assert.rejects(new GeminiGenerationProvider('test').generateBackendManifest(spec),/output token limit/);
+  assert.deepEqual(sent,[Number(stated.replace(/,/g,''))]);
+});
 
 test('Gemini per-file truncation stops without doubling into another whole-bundle request',async(t)=>{
   let calls=0;
