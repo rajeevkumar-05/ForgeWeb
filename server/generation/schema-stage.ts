@@ -3,6 +3,26 @@ import type {MasterSpecification} from '../domain.ts';
 import {GenerationEvidence} from '../providers/generation-evidence.ts';
 import {validateApplicationSchema,generateSchemaBindings} from './application-schema.ts';
 type File={path:string;content:string;requirementIds:string[]};
+/**
+ * A status-only step (for example "invalid input -> 422" or "deleted -> 404") whose
+ * `assertions` key is missing means exactly the same as `assertions: []`, which the
+ * validator and the Docker verifier already accept. Filling it in avoids rejecting
+ * an otherwise valid schema and paying for a retry. Any other shape, including a
+ * present but non-array value, is left for the validator to reject.
+ */
+export function withDefaultAssertions(content:string):string{
+ let schema:unknown;
+ try{schema=JSON.parse(content);}catch{return content;}
+ const workflows=(schema as {workflows?:unknown})?.workflows;
+ if(!Array.isArray(workflows))return content;
+ let changed=false;
+ for(const workflow of workflows){
+  const steps=(workflow as {steps?:unknown})?.steps;
+  if(!Array.isArray(steps))continue;
+  for(const step of steps)if(step&&typeof step==='object'&&!Array.isArray(step)&&!('assertions' in step)){(step as Record<string,unknown>).assertions=[];changed=true;}
+ }
+ return changed?JSON.stringify(schema,null,2):content;
+}
 export async function generateSchemaStage(spec:MasterSpecification,request:(prompt:string,path:string,budget:number)=>Promise<{files:File[]}>,evidence:GenerationEvidence):Promise<File[]>{
  const path='shared/application-schema.json',requirements=spec.requirements.map(value=>value.id);
  const approvedRoutes=spec.architecture.backend.routes?.filter(route=>!/^GET\s+\/health\s*$/i.test(route));
@@ -19,7 +39,7 @@ export async function generateSchemaStage(spec:MasterSpecification,request:(prom
    if(response.files?.length!==1||response.files[0]?.path!==path)throw new ApiError(422,'APPLICATION_SCHEMA_INVALID','The schema stage must return one canonical schema file.');
    const candidate=response.files[0];
    if(!candidate.requirementIds?.length||!candidate.requirementIds.every(id=>requirements.includes(id)))throw new ApiError(422,'APPLICATION_SCHEMA_INVALID','Schema requirement mapping is invalid.');
-   return candidate;
+   return {...candidate,content:withDefaultAssertions(candidate.content)};
   };
   file=accept(await request(prompt,path,6000));
   // One bounded retry with the validator's exact reason; a second rejection stops
