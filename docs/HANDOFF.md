@@ -7,6 +7,7 @@ Update this file at the end of every session. Put no secrets in it.
 | 1. Offline fixes | Done 2026-12-17 (commits `f3330f3`..`79353b3`) |
 | 2. One paid Gemini build | Done 2026-12-17: build `build_f59d4a8d5bf146218efc` passed full validation, $0.40 |
 | 3. Verify the generated app | Done 2026-12-17, with open problems below |
+| 4. Open problems, offline | Done 2026-12-17 (commits `a43f1f6`, `03fdb23`, `7a06673`). The styling fix still needs a paid rebuild to prove it |
 
 Working: prompt routing, key and error handling, token budgets, resumable checkpoints, Visual Code Map, and the built-in CRUD builder (tested end to end).
 
@@ -25,13 +26,13 @@ No Gemini request was made. Every result below is from mocked tests or offline D
 6. Other canonical-schema breaks (`79353b3`). The final verifier also fails when `routes.py` uses a different path or path-parameter name, the wrong success status, a non-canonical or missing response model, or an untyped body, or when `main.py` mounts the router under the wrong prefix. `server/generation/route-contract-check.ts` is a static AST check run when `routes.py` and `main.py` are generated. Gemini then retries only that file with the exact reason. It also rejects rebinding or aliasing a canonical model name in any backend module. Constructs it cannot resolve (computed paths, `add_api_route`, unknown types) are not judged, to avoid paid retries on guesses. Repairs and edits can no longer rewrite `frontend/src/lib/contracts.ts` or `backend/app/schemas/generated_contracts.py` in a schema-first project. Tests: `route-contract-check.test.ts`, including a Docker test that confirms each rule matches a real verifier failure.
 
 ## Open problems
-- Generated stylesheet does not cover later files' classes. `styles.css` is generated before the shell, pages and modal, which then invent their own class names: in the live app 24 of 27 classes in `Shell.tsx` and 39 of 44 in the task modal are undefined, so the top bar and task form render unstyled (they still work). Nothing checks class coverage. Fixing it needs a generation change plus a paid regeneration to verify.
-- The Database tab lists `users` and `categorys` tables that the generated task app does not use (they come from the generic persistent repository template).
+- The stylesheet fix (Phase 4, item 1) is tested only with mocks. A paid rebuild must show that Gemini follows the class list and that the shell and modal render styled. TaskPulse Flow itself is unchanged and still renders its top bar and task form unstyled.
+- The class check covers staged Gemini and Sol generation only. AI follow-up edits (`project-edit.ts`) and the free-tier gateway path (`freellmapi`) can still add classes that `styles.css` does not define. An edit check would have to judge only newly added classes, because existing projects already contain undefined ones.
 - The paid follow-up edit test (for example "Add CSV export") has not been run.
 - Gemini backend files keep a fixed 4,096-token cap with no truncation retry. A truncated backend file stops the build (resumable). It did not happen in the live run.
 - Frontend files may still declare their own DTOs with canonical names. TypeScript in the Docker verifier catches incompatible ones only at the end.
-- The `database is locked` test flake (see above) is unfixed.
-- `README.md` still says Gemini backend files use 2,048 output tokens; the code uses 4,096.
+- The `concurrent SQLite transactions` test flake is unfixed. In Phase 4 it failed in two of three full runs by hitting its 30-second WSL timeout; on its own it passes in about 5 seconds.
+- TaskPulse Flow's project status still reads `validation_failed`. Export validation set it before `f319896` fixed the export check; version 1 itself passed. Running export validation again should set it to `ready_to_export`.
 
 ## Phase 2: one paid build, only after the user says "go"
 - Confirm Docker is running and that the `node:22-bookworm-slim` and `python:3.12-slim` images and the `forgeweb-runtime-*` volumes exist. On 2026-12-17 Docker 29.9.3, `python:3.12-slim` and both volumes were present.
@@ -73,8 +74,24 @@ Phase 3 (no Gemini calls), verified on the live Docker preview (Vite, FastAPI an
 
 Tests after these fixes: 323, 322 pass, 1 known FastAPI failure, with `FORGEWEB_RUN_CONTAINER_TESTS=1` (Docker tests included). Typecheck and build pass.
 
+## Phase 4: open problems, offline (2026-12-17)
+No Gemini request was made. Evidence comes from the saved TaskPulse Flow data (read only) and mocked tests. I fetched Google's public pricing page once.
+
+1. Stylesheet coverage (`a43f1f6`). Cause: `fileDependencyContext` sends `styles.css` to later files through `compactStitchReference`, which keeps 16 colours and a 1,200-character slice of rules. For TaskPulse Flow that slice held only the `:root` variables: `Shell.tsx` received 1,434 characters and none of the 58 class selectors, so Gemini invented class names. Fix: in staged generation, each `.tsx` request now lists the classes `styles.css` defines. The stylesheet brief says later files may use only those classes. `server/generation/style-coverage.ts` checks every `.tsx` file as it is generated (fresh or reused from cache). Static class names in `className` that no stylesheet defines reject the file, which is retried once with the exact names; a second rejection stops the build as resumable. Dynamic fragments such as `status-${x}` and helper-call results are not judged, and Tailwind or `@import` stylesheets are skipped. On the saved files the check reports 24 undefined classes in `Shell.tsx`, 40 in the task modal, 5, 2 and 3 in the other pages, and none in `App.tsx`/`main.tsx`. Tests: `style-coverage.test.ts`.
+2. Database tab (`03fdb23`). Cause: `databaseInfo` in `project-workspace.ts` listed every entity the planner proposed (`Task, User, Category, ActivityLog`) and pluralised it by adding "s". The repository template was not involved. The generated backend stores everything in one `records` table under the collections `tasks` and `activity`. The tab now lists the collections the backend source passes to the repository (string literals and module-level constants). For TaskPulse Flow these are `tasks` and `activity`. Projects whose backend uses only the default collection (local templates) keep the planned entities, now pluralised correctly (`categories`). CRUD-builder projects are unchanged. Display only; no data changed. Tests: `workspace-database.test.ts`.
+3. README (`7a06673`). The Gemini backend note now says 4,096 output tokens per file. A test compares the README figure with the cap a mocked backend request sends.
+
+Tests: 331, 323 pass, 6 skipped (Docker), 2 fail: the known FastAPI failure and the `concurrent SQLite transactions` flake (30-second timeout, passes alone). Typecheck and build pass. Docker tests (`FORGEWEB_RUN_CONTAINER_TESTS=1`) were not rerun; no verifier code changed.
+
+### Cost of the paid checks (not run; waiting for "go")
+Prices from Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3.75 per 1M output (thinking included) until 2026-12-31. Both double from 2027-01-01.
+- Rebuild to prove the styling fix: a new build from the Phase 2 prompt creates a new project, and the checkpoint cache is per project, so nothing is reused. Phase 2 measured 25 calls, 156,844 input and 75,109 output tokens, $0.40. That included two schema calls for a bug fixed since (about $0.02). The class list adds about 2,000 input tokens across the 7 `.tsx` calls (under $0.01). Each `.tsx` file rejected by the new check costs one more call: about $0.015 for the shell and $0.02–0.05 per page at Phase 2 sizes. If every file is rejected once, that adds about $0.15. Expected: $0.40–0.45 if Gemini follows the list, up to about $0.60 with retries and validation repairs. Ceiling with the Phase 2 limits (350,000 input, 170,000 output): $0.90. From 2027-01-01: expected $0.80–1.20, ceiling $1.80.
+- "Add CSV export" on TaskPulse Flow: each edit call is about 6,600 input tokens (measured offline from the real edit prompt and the 12,000-character context limit) and at most 4,800 output tokens. One accepted call costs about $0.01–0.025. A failed local validation allows two repair calls, and a truncated response is repeated once at 9,600 tokens, so the worst case is 6 calls, about $0.20. From 2027-01-01 both figures double. The edit itself is not checked for undefined classes.
+
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
+
+- 2026-12-17, Phase 4 (offline). Fixed stylesheet class coverage (`a43f1f6`), the Database tab's planned-entity tables (`03fdb23`) and the README token cap (`7a06673`), pushed to `forgeweb/main`. No Gemini calls. Tests: 331, 323 pass, 6 skipped, the known FastAPI failure plus the SQLite concurrency flake; typecheck and build pass. Next, only after the user says "go": one rebuild with the Phase 2 prompt to prove the styling fix (about $0.40–0.60), and the "Add CSV export" edit on TaskPulse Flow (about $0.01–0.03, at most about $0.20).
 
 - 2026-12-17, Phases 2 and 3. Gemini build passed full validation after fixes `d05cf2b` and `9039c7a`; live app checked in the browser; export fixed in `f319896`. About $0.40 total. Next: fix stylesheet class coverage (needs a paid regeneration to verify) and, if wanted, the paid follow-up edit test.
 
