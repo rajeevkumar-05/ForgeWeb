@@ -8,10 +8,22 @@ import {generateSchemaStage} from './schema-stage.ts';
 import {frontendSourceIssues} from './frontend-quality.ts';
 type File={path:string;content:string;requirementIds:string[]};
 type Request=(prompt:string,path:string,budget:number)=>Promise<{files:File[]}>;
+// Source paths ("src/pages/DashboardPage.tsx", "TaskList.tsx") and route paths ("/tasks/:id")
+// that planners attach to page names. "Tasks/Projects" and "../Home" are not matched.
+const PAGE_NAME_PATHS=/(?:[\w.-]+[\\/])+[\w.-]+\.[jt]sx?\b|\b[\w-]+\.[jt]sx\b|(?<![\w.])\/[\w/:{}.-]*/gi;
+/** Component name for an approved page: its words without attached file or route paths. */
+function pageComponentName(name:string):string{
+ const clean=(value:string)=>value.replace(/[^a-z0-9]/gi,'').slice(0,40);
+ const words=clean(name.replace(PAGE_NAME_PATHS,' '));
+ if(words)return words;
+ // The name is only a path: use its file name without the extension.
+ const last=name.match(PAGE_NAME_PATHS)?.at(-1)?.split(/[\\/]/).filter(Boolean).at(-1)?.replace(/\.[jt]sx?$/i,'')??'';
+ return clean(last)||'View';
+}
 export function frontendPagePaths(spec:MasterSpecification):string[]{
  const pages=spec.architecture.frontend.pages;
  if(!pages.length||pages.length>12)throw new ApiError(422,'FRONTEND_PAGE_LIMIT','Approve between one and twelve frontend pages before generation.');
- return pages.map((name,index)=>`frontend/src/pages/Page${index+1}_${name.replace(/[^a-z0-9]/gi,'').slice(0,40)||'View'}.tsx`);
+ return pages.map((name,index)=>`frontend/src/pages/Page${index+1}_${pageComponentName(name)}.tsx`);
 }
 function valid(file:File,path:string,requirements:Set<string>):boolean{
  if(!file||file.path!==path||typeof file.content!=='string'||!file.content.trim()||file.content.length>180000||!Array.isArray(file.requirementIds)||!file.requirementIds.length||!file.requirementIds.every(id=>requirements.has(id)))return false;
