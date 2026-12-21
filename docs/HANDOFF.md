@@ -28,11 +28,9 @@ No Gemini request was made. Every result below is from mocked tests or offline D
 ## Open problems
 - The stylesheet fix (Phase 4, item 1) is tested only with mocks. A paid rebuild must show that Gemini follows the class list and that the shell and modal render styled. TaskPulse Flow itself is unchanged and still renders its top bar and task form unstyled.
 - The free-tier gateway path (`freellmapi`) can still generate classes that `styles.css` does not define. Staged generation and AI edits are checked.
-- The paid follow-up edit test ("Add CSV export of the task list") ran once on 2026-12-22 and failed safely; see the session log. The fixes are tested offline only. A second run needs the user's "go".
 - AI edits fail without a repair attempt when a `frontend/src/` change leaves `frontend/preview.html` unchanged (`EDIT_PREVIEW_REQUIRED`). The edit prompt now states this rule. Still proposed, not made: require the preview change only for `.tsx`, `.jsx` and `.css` changes, and repair a missing one instead of rejecting. Waiting for the user's decision.
 - Gemini backend files keep a fixed 4,096-token cap with no truncation retry. A truncated backend file stops the build (resumable). It did not happen in the live run.
 - Frontend files may still declare their own DTOs with canonical names. TypeScript in the Docker verifier catches incompatible ones only at the end.
-- TaskPulse Flow's project status still reads `validation_failed`. Export validation set it before `f319896` fixed the export check; version 1 itself passed. Running export validation again should set it to `ready_to_export`.
 
 ## Phase 2: one paid build, only after the user says "go"
 - Confirm Docker is running and that the `node:22-bookworm-slim` and `python:3.12-slim` images and the `forgeweb-runtime-*` volumes exist. On 2026-12-17 Docker 29.9.3, `python:3.12-slim` and both volumes were present.
@@ -94,6 +92,8 @@ Prices from Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3
 
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
+
+- 2026-12-22, second live follow-up edit: "Add CSV export of the task list" succeeded with 1 Gemini call, 27,463 input and 2,369 output tokens, about $0.029 (both attempts together: $0.084). Saved as TaskPulse Flow version 2; it changed only the Task Explorer page and `preview.html`; 19 of 19 checks passed. Checked in the live Docker app: the button exports the tasks currently shown, quotes, commas and line breaks are escaped correctly, a status filter is respected, the button is disabled with no tasks, tasks saved under version 1 are still there, no console errors. Project export validates, and the Visual Code Map uses version 2. Gemini escaped the line break correctly this time, so the automatic correction has not been exercised live. Backup: `forgeweb-build-backups/5-after-csv-edit`. Next: the paid rebuild to prove the styling fix, only after the user's "go".
 
 - 2026-12-22, first live follow-up edit: "Add CSV export of the task list" on TaskPulse Flow. 2 Gemini calls, 54,752 input and 3,575 output tokens, about $0.054. Rejected with "frontend JSX could not be parsed", then a repair whose replacement did not match. Version 1 is unchanged. Likely cause, reproduced offline with the same two errors but not confirmed because the reply was not recorded: a source `\n` escaped once instead of twice in the JSON reply becomes a real line break inside a string. Fixes: that break is written back as `\n` when the file then parses; the prompt states the escaping rule; syntax errors name the line; a mismatched replacement names the file and text and is retried within the same limit of three calls; the preview's inline scripts are syntax-checked; edit replies are recorded when diagnostics are on. Tests: 347, 346 pass with the Docker tests on, 1 known FastAPI failure. Next: restart the server, get the user's "go", run the edit again.
 
