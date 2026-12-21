@@ -1,6 +1,7 @@
 import type {GeneratedFile,MasterSpecification} from '../domain.ts';
 import {ApiError,digest,safePath} from '../lib.ts';
 import {definedStylesheetClasses} from './style-coverage.ts';
+import {healStringLineBreaks} from './source-syntax.ts';
 export type EditContext={paths:string[];snippets:Array<{path:string;content:string}>};
 export type EditRequest={prompt:string;files:GeneratedFile[];context:EditContext};
 export type EditPatch={status:'edited'|'needs_context';message:string;edits:Array<{path:string;before:string;after:string}>};
@@ -10,7 +11,7 @@ const editable=(path:string)=>/^(frontend\/src\/[\w/.-]+\.(?:tsx?|jsx?|css)|fron
 export function editPrompt(spec:MasterSpecification,request:EditRequest):string{
  const classes=definedStylesheetClasses(request.files);
  return ['Edit the existing customer application, not ForgeWeb. Implement the requested behavior; never substitute a restyled template. Preserve unrelated behavior, API boundaries, authentication and persistent data. Do not claim tests passed.',
- 'Return exact string replacements in edits. For an existing file, before must match exactly once in its current source. Empty before is permitted ONLY to create a new source file. No file deletions, environment/credential files, database files or package/toolchain changes. Use only supplied source; if it is insufficient, return needs_context with an explanation and no edits. Return edited only for actual behavioral/source changes, never empty or no-op edits. Keep changes small and contract-matched across React and FastAPI. If any file under frontend/src changes, also edit frontend/preview.html to match in the same response; a frontend change without a preview change is rejected.',
+ 'Return exact string replacements in edits. For an existing file, before must match exactly once in its current source. Empty before is permitted ONLY to create a new source file. No file deletions, environment/credential files, database files or package/toolchain changes. Use only supplied source; if it is insufficient, return needs_context with an explanation and no edits. Return edited only for actual behavioral/source changes, never empty or no-op edits. The edits are JSON strings: write a source escape such as \\n inside a quoted string as \\\\n in the JSON, never as a real line break. Keep changes small and contract-matched across React and FastAPI. If any file under frontend/src changes, also edit frontend/preview.html to match in the same response; a frontend change without a preview change is rejected.',
  ...(request.files.some(f=>f.path==='shared/application-schema.json')?[`Never edit ${CANONICAL_BINDINGS.join(' or ')}: they are generated from shared/application-schema.json. Fix the files that import them.`]:[]),
  ...(classes?.length?[`frontend/src/styles.css defines only these CSS classes: ${classes.join(' ')}. New or changed className values must use them, reuse the file's existing ones, or come with a matching rule added to frontend/src/styles.css; an undefined new class is rejected.`]:[]),
  JSON.stringify({product:spec.productName,request:request.prompt,requirements:spec.requirements.map(r=>({id:r.id,title:r.title})),apiRoutes:spec.architecture.backend.routes,files:request.files.map(f=>({path:f.path,digest:f.digest,characters:f.content.length})),source:request.context.snippets})].join('\n\n');
@@ -28,9 +29,10 @@ export function applyEditPatch(files:GeneratedFile[],raw:unknown,requirementIds:
   // make the backend agree with itself instead of the schema, so it is refused here.
   if(CANONICAL_BINDINGS.includes(operation.path)&&files.some(f=>f.path==='shared/application-schema.json'))throw new ApiError(422,'EDIT_INVALID_PATCH',`${operation.path} is generated from shared/application-schema.json and cannot be edited; change the files that import it instead.`);
   const file=candidate.find(f=>f.path===operation.path);
-  if(file){if(!operation.before||operation.before===operation.after||file.content.split(operation.before).length!==2)throw new ApiError(422,'EDIT_STALE_PATCH','The replacement is ambiguous, stale or unchanged; no files changed.');file.content=file.content.replace(operation.before,()=>operation.after);if(!file.content.trim())throw new ApiError(422,'EDIT_INVALID_PATCH','Removing whole source files is not supported.');file.digest=digest(file.content);}
+  if(file){const matches=operation.before?file.content.split(operation.before).length-1:0;if(operation.before===operation.after||matches!==1)throw new ApiError(422,'EDIT_STALE_PATCH',`The replacement is ambiguous, stale or unchanged; no files changed. ${operation.path}: ${!operation.before?'before is empty but the file exists':operation.before===operation.after?'before and after are identical':`before matches ${matches} places instead of exactly one`}: ${JSON.stringify(operation.before.slice(0,200))}`);file.content=file.content.replace(operation.before,()=>operation.after);if(!file.content.trim())throw new ApiError(422,'EDIT_INVALID_PATCH','Removing whole source files is not supported.');file.digest=digest(file.content);}
   else{if(operation.before||!operation.after.trim())throw new ApiError(422,'EDIT_INVALID_PATCH','New files must have empty before and nonempty source.');candidate.push({path:operation.path,content:operation.after,digest:digest(operation.after),requirementIds});}
   modified.add(operation.path);
  }
+ for(const file of candidate)if(modified.has(file.path)){const healed=healStringLineBreaks(file.path,file.content);if(healed!==file.content){file.content=healed;file.digest=digest(healed);}}
  if(modified.size>8)throw new ApiError(422,'EDIT_INVALID_PATCH','Edit at most eight files at once.');return {files:candidate,modifiedFiles:[...modified]};
 }

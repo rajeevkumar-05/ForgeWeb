@@ -1,4 +1,5 @@
 import {parse} from '@babel/parser';
+import {syntaxErrorDetail} from './source-syntax.ts';
 
 type Node = {type?:string;[key:string]:unknown};
 function node(value:unknown):Node { return value && typeof value==='object' ? value as Node : {}; }
@@ -27,7 +28,7 @@ export function frontendInteractionIssues(files:Array<{path:string;content:strin
   for(const file of files.filter(file=>file.path.endsWith('.tsx'))){
     let ast:unknown;
     try { ast=parse(file.content,{sourceType:'module',plugins:['typescript','jsx']}); }
-    catch { issues.push(`${file.path}: frontend JSX could not be parsed`); continue; }
+    catch(error) { issues.push(`${file.path}: frontend JSX could not be parsed. ${syntaxErrorDetail(error,file.content)}`); continue; }
     function visit(value:unknown,ancestors:Node[]):void {
       if(Array.isArray(value)){for(const child of value)visit(child,ancestors);return;}
       if(!value||typeof value!=='object')return;

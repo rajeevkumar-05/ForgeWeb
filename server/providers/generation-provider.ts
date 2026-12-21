@@ -187,7 +187,12 @@ const GEMINI_MAX_OUTPUT_TOKENS = 16_000;
 const geminiStagedFileCap = (budget: number): number => Math.min(budget * 2, GEMINI_MAX_OUTPUT_TOKENS);
 
 export class GeminiGenerationProvider implements ApplicationGenerationProvider {
-  edit(specification:MasterSpecification,request:EditRequest):Promise<EditPatch>{return this.request(editPrompt(specification,request),editSchema,4800,'edit');}
+  async edit(specification:MasterSpecification,request:EditRequest):Promise<EditPatch>{
+    const patch=await this.request<EditPatch>(editPrompt(specification,request),editSchema,4800,'edit');
+    // Written only with FORGEWEB_GENERATION_DIAGNOSTICS=true, so a rejected edit can be examined.
+    await this.evidence?.record({event:'edit_patch',provider:this.id,model:this.modelFor('edit'),request:request.prompt.slice(0,4_000),patch}).catch(()=>console.warn('Local generation evidence could not be saved.'));
+    return patch;
+  }
   readonly id = "google-gemini" as const;
   readonly mode = "gemini" as const;
   readonly model: string;

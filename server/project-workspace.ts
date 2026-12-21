@@ -17,6 +17,7 @@ import { buildCodeMap, type CodeMap } from './project-code-map.ts';
 import { dirname, join } from 'node:path';
 import {sourceValidation,versionSourceHash} from './version-validation.ts';
 import {addedUndefinedClassIssues} from './generation/style-coverage.ts';
+import {inlineScriptIssues} from './generation/source-syntax.ts';
 import type {ApplicationGenerationProvider} from './providers/generation-provider.ts';
 import {applyEditPatch} from './generation/project-edit.ts';
 import {selectEditContext} from './generation/edit-context.ts';
@@ -484,39 +485,55 @@ export class ProjectWorkspaceService {
     const check=async(files:GeneratedFile[],modified:string[])=>{
       const result = validateStoredProject(files);
       result.push(...await sourceValidation(files));
+      const previewPath='frontend/preview.html';
+      if(ai&&modified.includes(previewPath)){const issues=inlineScriptIssues(previewPath,files.find(file=>file.path===previewPath)?.content??'');result.push({id:id('check'),name:'Preview scripts',status:issues.length?'failed':'passed',evidence:issues.length?issues.join('\n'):'Every inline preview script parses.'});}
       if(ai){const issues=addedUndefinedClassIssues(workspace.files,files,modified);result.push({id:id('check'),name:'Styles for edited components',status:issues.length?'failed':'passed',evidence:issues.length?issues.join('\n'):'Every class this edit adds is defined in the generated stylesheet.'});}
       if(result.every(item=>item.status==='passed')&&ai&&this.compiler)result.push(await this.compiler(files));
       return result;
     };
     let editorCalls=0;
     const callEditor=async(request:Parameters<NonNullable<ApplicationGenerationProvider['edit']>>[1])=>{await this.assertValidatorReady();editorCalls++;return withUsage(usage,()=>this.editor!.edit!(workspace.specification!,request));};
-    let candidate = ai?applyEditPatch(workspace.files,await callEditor({prompt:editRequestPrompt(prompt,workspace.specification!),files:workspace.files,context}),requirementIds):applyScopedEdit(workspace.files, prompt);
+    // A replacement that does not match the source is worth one more request, because it
+    // can name the exact mismatch. All corrections share EDIT_REPAIR_ATTEMPTS.
+    let attempt=0;
+    const mismatch=(error:unknown)=>error instanceof ApiError&&error.code==='EDIT_STALE_PATCH'?error.message:undefined;
+    const correction=(reason:string)=>`\n\nYour previous edits were rejected and nothing changed: ${reason}\nCopy each before exactly from the supplied source, including whitespace, with enough surrounding text to match one place.`;
+    const firstEdit=async()=>{
+      const request={prompt:editRequestPrompt(prompt,workspace.specification!),files:workspace.files,context};
+      try{return applyEditPatch(workspace.files,await callEditor(request),requirementIds);}
+      catch(error){const reason=mismatch(error);if(!reason)throw error;attempt++;return applyEditPatch(workspace.files,await callEditor({...request,prompt:request.prompt+correction(reason)}),requirementIds);}
+    };
+    let candidate = ai?await firstEdit():applyScopedEdit(workspace.files, prompt);
     guard(candidate);
     let checks = await check(candidate.files,candidate.modifiedFiles);
     // Targeted repair of the AI edit itself: the failing evidence and the files the
     // edit touched go back to the editor (at most two more attempts). The previous
     // version stays current unless a repaired candidate passes every check.
-    let unchanged:string|undefined;
-    for(let attempt=1;ai&&attempt<=EDIT_REPAIR_ATTEMPTS&&checks.some(item=>item.status==='failed');attempt++){
+    let unchanged:string|undefined,rejected='';
+    while(ai&&attempt<EDIT_REPAIR_ATTEMPTS&&checks.some(item=>item.status==='failed')){
+      attempt++;
       const failed=checks.find(item=>item.status==='failed')!,previous=candidate;
       try{
         const paths=[...new Set([...affectedPaths(failed.evidence,candidate.files),...candidate.modifiedFiles])].slice(0,8);
-        const repairRequest=`${repairPrompt(failed,paths,attempt,EDIT_REPAIR_ATTEMPTS)}\n\nOriginal change request: ${prompt}`;
+        const repairRequest=`${repairPrompt(failed,paths,attempt,EDIT_REPAIR_ATTEMPTS)}\n\nOriginal change request: ${prompt}${rejected}`;
         const repairContext:import('./generation/project-edit.ts').EditContext=await this.editContext(projectId,`edit-repair-${originalVersion}-${attempt}`,candidate.files,`${repairRequest}\n${paths.join(' ')}`);
         const repaired=applyEditPatch(candidate.files,await callEditor({prompt:repairRequest,files:candidate.files,context:repairContext}),requirementIds);
         const merged={files:repaired.files,modifiedFiles:[...new Set([...candidate.modifiedFiles,...repaired.modifiedFiles])]};
         guard(merged);
-        candidate=merged;
+        candidate=merged;unchanged=undefined;rejected='';
         checks=await check(candidate.files,candidate.modifiedFiles);
       }catch(error){
-        // Another attempt would repeat the same paid request against the same checks.
+        // A mismatched replacement can be corrected; anything else would repeat the same
+        // paid request against the same checks.
+        const reason=candidate===previous?mismatch(error):undefined;
         if(candidate===previous)unchanged=error instanceof Error?error.message:'The repair could not be applied.';
-        break;
+        if(!reason)break;
+        rejected=correction(reason);
       }
     }
     if (checks.some((check) => check.status === "failed")) {
       const failed=checks.find(item=>item.status==='failed')!;
-      throw new ApiError(422, "EDIT_VALIDATION_FAILED", `Changes could not be applied. Validation failed and your previous version is safe. ${failed.name}: ${failed.evidence.slice(0,400)}${unchanged?` The targeted repair made no change (${unchanged.slice(0,200)}); it was not repeated.`:''}`);
+      throw new ApiError(422, "EDIT_VALIDATION_FAILED", `Changes could not be applied. Validation failed and your previous version is safe. ${failed.name}: ${failed.evidence.slice(0,400)}${unchanged?` The targeted repair made no change (${unchanged.slice(0,200)}); ${attempt<EDIT_REPAIR_ATTEMPTS?'it was not repeated':'no attempts are left'}.`:''}`);
     }
     await this.store.mutate((database) => {
       const project = database.projects[projectId];
