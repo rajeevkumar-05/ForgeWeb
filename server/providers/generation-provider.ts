@@ -244,7 +244,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     const files: ProviderManifest['files'] = [];
     // The other ways a file breaks the canonical contract (rebound model names, wrong
     // route paths, status codes, response or body models) get the same single retry.
-    const contractIssues = (file: ProviderManifest['files'][number]) => backendContractIssues(file.path, [...files, file], specification.implementationContext?.applicationSchema);
+    const contractIssues = (file: ProviderManifest['files'][number]) => backendContractIssues(file.path, [...files, file], specification.implementationContext?.applicationSchema, specification.implementationContext?.queryParameters);
     for (const path of paths) {
       // Staged builds send only the signatures of already accepted files (bodies are
       // complete, not missing), so the context stays small as the backend grows.

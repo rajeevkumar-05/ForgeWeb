@@ -9,7 +9,7 @@ import type {ApplicationSchema} from './application-schema.ts';
 // the final Docker verification still runs.
 const script=String.raw`import ast,json,re,sys
 p=json.load(sys.stdin)
-models=set(p['models']);routes=p['routes'];files={f['path']:f['content'] for f in p['files']};target=p['target']
+models=set(p['models']);routes=p['routes'];query=p.get('query') or {};files={f['path']:f['content'] for f in p['files']};target=p['target']
 METHODS={'GET','POST','PUT','PATCH','DELETE'}
 TYPE_ALIAS=getattr(ast,'TypeAlias',None)
 errors=[]
@@ -92,6 +92,34 @@ def body_shapes(node,path_names):
         if kind and SCALAR.fullmatch(kind): continue
         result.append(kind)
     return result
+def query_names(node,rtree,depth=0):
+    # Query names a handler accepts, or None when they cannot be known statically: the raw
+    # request, a query model, **kwargs, or a filter dependency defined in another module.
+    args=node.args;positional=args.posonlyargs+args.args
+    if args.kwarg: return None
+    defaults=[None]*(len(positional)-len(args.defaults))+list(args.defaults)
+    accepted=set()
+    for arg,default in list(zip(positional,defaults))+list(zip(args.kwonlyargs,args.kw_defaults)):
+        annotation=arg.annotation
+        metadata=annotation.slice.elts[1:] if isinstance(annotation,ast.Subscript) and isinstance(annotation.slice,ast.Tuple) and shape(annotation.value)=='Annotated' else []
+        name=annotation.id if isinstance(annotation,ast.Name) else annotation.attr if isinstance(annotation,ast.Attribute) else ''
+        if name=='Request': return None
+        marker=next((item for item in [default,*metadata] if callee(item) in INJECTED),None);kind=callee(marker) if marker is not None else ''
+        if kind in ('Depends','Security'):
+            target=marker.args[0] if marker.args else next((k.value for k in marker.keywords if k.arg=='dependency'),annotation)
+            local=next((item for item in rtree.body if isinstance(item,(ast.FunctionDef,ast.AsyncFunctionDef)) and isinstance(target,ast.Name) and item.name==target.id),None)
+            if local is not None and depth<3:
+                inner=query_names(local,rtree,depth+1)
+                if inner is None: return None
+                accepted|=inner
+            elif re.search(r'filter|query|param|search|pagin|list',ast.unparse(target) if target is not None else '',re.I): return None
+            continue
+        if kind=='Query' and shape(annotation.slice.elts[0] if metadata else annotation) in classes|derived|models: return None
+        if kind and kind!='Query': continue
+        alias=next((k.value for k in marker.keywords if k.arg in ('alias','validation_alias')),None) if kind=='Query' else None
+        if alias is not None and const(alias) is None: return None
+        accepted.add(const(alias) if alias is not None else arg.arg)
+    return accepted
 def shadowed_routes(ordered):
     # FastAPI serves the first declared match, so GET /tasks/{id} above GET /tasks/metrics
     # receives 'metrics' as an id. Typed convertors ({id:int}) do not match it; not judged.
@@ -149,6 +177,10 @@ def route_issues(declared,include):
                 wrong=[s for s in shapes if s is not None and (s in models|classes or s.split('[')[0] in ('dict','Any','object'))]
                 if wrong: issues.append('routes.py: '+method+' '+path+' takes the request body as '+wrong[0]+'; annotate it '+model+' from app.schemas.generated_contracts')
                 elif None not in shapes: issues.append('routes.py: '+method+' '+path+' must take the request body as a parameter annotated '+model+' from app.schemas.generated_contracts')
+        wanted=query.get(method+' '+path) or []
+        accepted=query_names(node,routes_tree) if wanted else None
+        ignored=[name for name in wanted if name not in accepted] if accepted is not None else []
+        if ignored: issues.append('routes.py: '+method+' '+path+' ignores the query parameter(s) '+', '.join(ignored)+' that the frontend sends; declare each one under exactly that name (or with Query(alias=...)) and apply it')
     return issues,missing
 routes_tree=parse('backend/app/api/routes.py')
 if routes and routes_tree and target in ('backend/app/api/routes.py','backend/app/main.py'):
@@ -177,9 +209,9 @@ print(json.dumps(errors))`;
  * files accepted before it. Returns [] when the checker cannot run; the final
  * verification remains authoritative.
  */
-export function backendContractIssues(target:string,files:Array<{path:string;content:string}>,schema:Pick<ApplicationSchema,'models'|'routes'>|undefined):Promise<string[]>{
+export function backendContractIssues(target:string,files:Array<{path:string;content:string}>,schema:Pick<ApplicationSchema,'models'|'routes'>|undefined,query?:Record<string,string[]>):Promise<string[]>{
  if(!schema||!target.endsWith('.py'))return Promise.resolve([]);
- const payload=JSON.stringify({target,models:Object.keys(schema.models),routes:schema.routes,files:files.filter(file=>file.path.endsWith('.py')).map(({path,content})=>({path,content}))});
+ const payload=JSON.stringify({target,models:Object.keys(schema.models),routes:schema.routes,query,files:files.filter(file=>file.path.endsWith('.py')).map(({path,content})=>({path,content}))});
  return new Promise(resolve=>{
   let launcher;try{launcher=resolvePythonLauncher();}catch{resolve([]);return;}
   const child=execPython(['-I','-S','-c',script],{windowsHide:true,timeout:pythonTimeoutMs(launcher,10000),maxBuffer:256000},(error,stdout)=>{

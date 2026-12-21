@@ -83,7 +83,7 @@ export type MasterSpecification = {
   stitchRequest?: { projectId: string; screenId?: string; generationStarted?: boolean };
   /** Accepted follow-up prompts in order (optional for legacy records). */
   changeHistory?: ChangeRecord[];
-  implementationContext?: {frontendTypes:Record<string,Record<string,{type:string;optional:boolean}>>;applicationSchema?:import('./generation/application-schema.ts').ApplicationSchema};
+  implementationContext?: {frontendTypes:Record<string,Record<string,{type:string;optional:boolean}>>;applicationSchema?:import('./generation/application-schema.ts').ApplicationSchema;/** Query names the frontend sends, by route such as "GET /api/tasks". */queryParameters?:Record<string,string[]>};
 };
 
 export type AgentRole = "engineering_planner" | "implementation" | "engineering_reviewer" | "validator";

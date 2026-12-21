@@ -1,6 +1,7 @@
 import {parse} from '@babel/parser';
 import type {GeneratedFile,MasterSpecification} from '../domain.ts';
 import {validateApplicationSchema} from './application-schema.ts';
+import {frontendQueryParameters} from './query-parameters.ts';
 
 type Statement=ReturnType<typeof parse>['program']['body'][number];
 type Declaration=NonNullable<Extract<Statement,{type:'ExportNamedDeclaration'}>['declaration']>;
@@ -94,5 +95,7 @@ export function frontendTypes(files:Array<Pick<GeneratedFile,'path'|'content'>>)
 
 export function withFrontendContract(specification:MasterSpecification,files:Array<Pick<GeneratedFile,'path'|'content'>>):MasterSpecification{
   const schema=files.find(file=>file.path==='shared/application-schema.json');
-  return {...specification,implementationContext:{...specification.implementationContext,frontendTypes:frontendTypes(files),...(schema?{applicationSchema:validateApplicationSchema(JSON.parse(schema.content),specification.architecture.backend.routes?.filter(route=>!/^GET\s+\/health\s*$/i.test(route)))}:{})}};
+  const applicationSchema=schema?validateApplicationSchema(JSON.parse(schema.content),specification.architecture.backend.routes?.filter(route=>!/^GET\s+\/health\s*$/i.test(route))):undefined;
+  const queryParameters=frontendQueryParameters(files,applicationSchema);
+  return {...specification,implementationContext:{...specification.implementationContext,frontendTypes:frontendTypes(files),...(applicationSchema?{applicationSchema}:{}),...(Object.keys(queryParameters).length?{queryParameters}:{})}};
 }
