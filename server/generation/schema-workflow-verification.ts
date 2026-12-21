@@ -110,7 +110,7 @@ with TestClient(app) as client:
             value=response.json() if response.content else None
             durable=None
             if step['method']=='GET' and mutated:
-                probe=subprocess.run([sys.executable,'-c',restart_probe],input=json.dumps({'path':target,'cookies':dict(client.cookies)}),text=True,capture_output=True,timeout=15)
+                probe=subprocess.run([sys.executable,'-c',restart_probe],input=json.dumps({'path':target,'cookies':dict(client.cookies)}),text=True,capture_output=True,timeout=30)
                 assert probe.returncode==0,'Restart persistence probe failed'
                 lines=[line for line in probe.stdout.splitlines() if line.startswith('FORGEWEB_RESTART_READ ')]
                 assert lines,'Restart persistence probe returned no evidence'

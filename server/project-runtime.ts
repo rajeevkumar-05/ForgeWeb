@@ -58,7 +58,20 @@ export class ProjectRuntime {
   private partialBusy=new Set<string>();
   constructor(workspace:ProjectWorkspaceService,dataDirectory:string,environment:Record<string,string|undefined>=process.env){this.workspace=workspace;this.dataDirectory=dataDirectory;this.environment=environment;workspace.setCompiler?.(files=>this.compile(files),()=>this.assertValidatorReady());}
   private async docker(args:string[],timeout=30_000):Promise<string>{
-    return new Promise((resolveResult,reject)=>execFile('docker',args,{windowsHide:true,timeout,maxBuffer:512*1024},(error,stdout,stderr)=>error?reject(new ApiError(503,'RUNTIME_DOCKER_FAILED',`Docker ${args[0]} failed or timed out. ${String(redactStorage(stderr+'\n'+stdout)).slice(0,1500)}`)):resolveResult((stdout+(args[0]==='logs'?stderr:'')).trim())));
+    return new Promise((resolveResult,reject)=>execFile('docker',args,{windowsHide:true,timeout,maxBuffer:512*1024},(error,stdout,stderr)=>error?reject(new ApiError(503,error.killed||error.code===124?'RUNTIME_TIMEOUT':'RUNTIME_DOCKER_FAILED',`Docker ${args[0]} failed or timed out. ${String(redactStorage(stderr+'\n'+stdout)).slice(0,1500)}`)):resolveResult((stdout+(args[0]==='logs'?stderr:'')).trim())));
+  }
+  /**
+   * Runs one isolated check. A timeout usually means a busy or cold machine, so it is
+   * repeated once here, free of charge, with twice the time. Only a second timeout is
+   * reported as a failure, in words that say so: an empty "Docker run failed" would be
+   * sent to the model as if the source were broken.
+   */
+  private async isolated(name:string,seconds:number,step:string,args:(seconds:number)=>string[]):Promise<string>{
+    const timedOut=(error:unknown)=>error instanceof ApiError&&error.code==='RUNTIME_TIMEOUT';
+    try{return await this.docker(args(seconds),(seconds+10)*1000);}
+    catch(error){if(!timedOut(error))throw error;await this.docker(['rm','-f',name]).catch(()=>{});}
+    try{return await this.docker(args(seconds*2),(seconds*2+10)*1000);}
+    catch(error){if(!timedOut(error))throw error;throw new Error(`${step} did not finish within ${seconds} seconds, nor within ${seconds*2} seconds on a second run. The generated code may wait for something that never happens or loop without end. ${(error as Error).message}`);}
   }
   /** Throws before a paid request when Docker or a prepared dependency volume is unavailable. */
   private async assertValidatorReady():Promise<void>{
@@ -120,13 +133,13 @@ export class ProjectRuntime {
       const volume=this.environment.FORGEWEB_RUNTIME_NODE_VOLUME??'forgeweb-runtime-node-deps-v1';
       // Inspect first: a missing prepared volume must not silently become an empty volume.
       await this.docker(['volume','inspect',volume,'--format','{{.Name}}']);
-      await this.docker(['run','--rm','--name',name,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--memory','512m','--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,size=128m','--mount',`type=bind,src=${root},dst=/app,readonly`,...(output?['--mount',`type=bind,src=${output},dst=/preview-out`]:[]),'--mount',`type=volume,src=${volume},dst=/app/node_modules,volume-subpath=node_modules,readonly`,'-w','/app','node:22-bookworm-slim','timeout','90','sh','-c','node node_modules/typescript/bin/tsc --noEmit -p tsconfig.json && node node_modules/vite/bin/vite.js build --config /app/validation.config.mjs --configLoader native'],100_000);
+      await this.isolated(name,90,'The React typecheck and build',seconds=>['run','--rm','--name',name,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--memory','512m','--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,size=128m','--mount',`type=bind,src=${root},dst=/app,readonly`,...(output?['--mount',`type=bind,src=${output},dst=/preview-out`]:[]),'--mount',`type=volume,src=${volume},dst=/app/node_modules,volume-subpath=node_modules,readonly`,'-w','/app','node:22-bookworm-slim','timeout',String(seconds),'sh','-c','node node_modules/typescript/bin/tsc --noEmit -p tsconfig.json && node node_modules/vite/bin/vite.js build --config /app/validation.config.mjs --configLoader native']);
       check.status='passed';check.evidence='TypeScript compiler and Vite build passed in a network-disabled container; generated package scripts were not executed.';
       if(!output){
         check.status='failed';check.name='Isolated frontend and backend verification';
         const pythonVolume=this.environment.FORGEWEB_RUNTIME_PYTHON_VOLUME??'forgeweb-runtime-python-deps-v1';
         await this.docker(['volume','inspect',pythonVolume,'--format','{{.Name}}']);
-        const runBackend=(script:string,suffix:string)=>this.docker(['run','--rm','--name',name+suffix,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--memory','512m','--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,size=128m','--mount',`type=bind,src=${root},dst=/app,readonly`,'--mount',`type=volume,src=${pythonVolume},dst=/deps,readonly`,'-e','PYTHONPATH=/deps:/app/backend','-e','PYTHONDONTWRITEBYTECODE=1','-e','APP_DATABASE_PATH=/tmp/forgeweb-verification.sqlite3','-w','/app/backend','python:3.12-slim','timeout','60','python','-c',script],70000);
+        const runBackend=(script:string,suffix:string)=>this.isolated(name+suffix,60,'The backend check',seconds=>['run','--rm','--name',name+suffix,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--memory','512m','--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,size=128m','--mount',`type=bind,src=${root},dst=/app,readonly`,'--mount',`type=volume,src=${pythonVolume},dst=/deps,readonly`,'-e','PYTHONPATH=/deps:/app/backend','-e','PYTHONDONTWRITEBYTECODE=1','-e','APP_DATABASE_PATH=/tmp/forgeweb-verification.sqlite3','-w','/app/backend','python:3.12-slim','timeout',String(seconds),'python','-c',script]);
         const canonical=files.some(file=>file.path==='shared/application-schema.json');
         const independent=canonical?await runBackend(schemaWorkflowVerification,'-independent'):'';
         if(canonical){

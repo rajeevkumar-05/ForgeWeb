@@ -275,3 +275,21 @@ test('no paid generation, repair or edit request is made while the validator is 
     assert.ok(readyChecks>0);
   }finally{store.close();await rm(directory,{recursive:true,force:true});}
 });
+
+test('a resumed build keeps a paid repair when the repaired files now pass, instead of buying it again',async()=>{
+  const {directory,store,buildId}=await approvedAiBuild();
+  try{
+    let generations=0,edits=0,slow=true;
+    const provider:ApplicationGenerationProvider={id:'openai',mode:'ai',model:'offline',async plan(){throw Error('Unexpected');},async generate(input){generations++;return generateDeterministicFiles(input);},async edit(_input,request){edits++;return edits===1?previewPatch(request.files,'repaired'):{status:'needs_context',message:'Nothing to fix',edits:[]};}};
+    const workflow=new BuildWorkflow(store,0,provider);
+    const isRepaired=(files:GeneratedFile[])=>files.find(file=>file.path==='frontend/preview.html')!.content.includes('repaired');
+    // The repair is right, but the machine is too slow to confirm it, as in the live rebuild.
+    workflow.workspace.setCompiler(async files=>({id:'verify',name:'Isolated frontend and backend verification',status:isRepaired(files)&&!slow?'passed':'failed',evidence:isRepaired(files)?'The backend check did not finish':'frontend/preview.html: broken'}));
+    await workflow.confirm(buildId);let view=await wait(workflow,buildId,['completed','failed']);
+    assert.equal(view.status,'failed');assert.equal(generations,1);assert.equal(edits,2);
+    slow=false;await workflow.retry(buildId);view=await wait(workflow,buildId,['completed','failed']);
+    assert.equal(view.status,'completed',view.error?.message);
+    assert.equal(generations,1,'nothing was generated again');assert.equal(edits,2,'the repair was not bought again');
+    assert.ok(isRepaired(store.read().versionFiles[store.read().projects[view.projectId].currentVersionId!]));
+  }finally{store.close();await rm(directory,{recursive:true,force:true});}
+});

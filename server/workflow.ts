@@ -808,6 +808,24 @@ export class BuildWorkflow {
     return this.get(buildId);
   }
 
+  /**
+   * The saved files of a resumed build whose last paid repair changed them, when they pass
+   * verification as they are. Generating again would restore the provider's cached originals
+   * and pay for the same repair a second time. Checking is local; when the files do not
+   * pass, the build continues through generation as before.
+   */
+  private async verifiedRepair(buildId: string, specification: MasterSpecification): Promise<GeneratedFile[] | undefined> {
+    const state = this.store.read();
+    const build = state.builds[buildId], saved = state.files[buildId];
+    if (specification.generator?.mode === "deterministic" || !saved?.length || !build.repairs?.some((repair) => repair.modifiedFiles.length > 0)) return undefined;
+    await this.workspace.assertValidatorReady();
+    await this.stage(buildId, "generating", "Checking the saved, repaired files before requesting anything from the model.");
+    const files = structuredClone(saved);
+    if ((await this.workspace.verifyGenerated(files))?.status !== "passed") return undefined;
+    await this.stage(buildId, "generating", "The saved, repaired files pass verification. No model request is needed.");
+    return files;
+  }
+
   private async execute(buildId: string): Promise<void> {
     const runKey = `execute:${buildId}`;
     if (this.running.has(runKey)) return;
@@ -835,8 +853,11 @@ export class BuildWorkflow {
         ? `${specification.generator?.provider ?? "AI"} is generating the approved React frontend and contract-matched Python backend.`
         : "Generating a secure prompt-specific application with the deterministic local fallback.");
       let files: GeneratedFile[];
+      const verified = specification.crud ? undefined : await this.verifiedRepair(buildId, specification);
       if (specification.crud) {
         files = crudFiles(specification);
+      } else if (verified) {
+        files = verified;
       } else if (this.generationProvider && specification.generator?.mode !== "deterministic") {
         await this.workspace.assertValidatorReady();
         let repaired = false;
