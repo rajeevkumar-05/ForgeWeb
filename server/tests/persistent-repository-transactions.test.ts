@@ -70,10 +70,15 @@ print('passed')
  }finally{await rm(directory,{recursive:true,force:true});}
 });
 
+// The database lives in Python's own temporary directory: through a WSL launcher the test
+// directory is a Windows drive mount, whose slow file locking timed this test out.
 test('concurrent SQLite transactions allocate unique IDs and preserve all writes',async()=>{
  const directory=await mkdtemp(join(tmpdir(),'repository-concurrency-'));
  try{assert.equal(await python(directory,`
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
+workspace=tempfile.TemporaryDirectory()
+repository=Repository(os.path.join(workspace.name,'application.sqlite3'))
 def insert(index):
     with repository.transaction() as tx:
         value=tx.next_id('tasks')
@@ -84,6 +89,7 @@ with ThreadPoolExecutor(max_workers=8) as pool: ids=list(pool.map(insert,range(4
 assert len(set(ids))==40
 assert len(repository.list('tasks'))==40
 assert len(repository.list('audits'))==40
+workspace.cleanup()
 print('passed')
 `),'passed');}finally{await rm(directory,{recursive:true,force:true});}
 });
