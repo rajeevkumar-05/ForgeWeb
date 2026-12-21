@@ -31,7 +31,7 @@ ForgeWeb is an existing app generator: prompt, architecture approval, generation
 ## Commands (PowerShell, project root)
 
 ```powershell
-$env:FORGEWEB_PYTHON_EXECUTABLE='wsl.exe -d Ubuntu --exec python3'
+$env:FORGEWEB_PYTHON_EXECUTABLE='wsl.exe -d Ubuntu --exec /root/.forgeweb-test-venv/bin/python'
 npx -y pnpm@12.23.0 run typecheck
 npx -y pnpm@12.23.0 test
 npx -y pnpm@12.23.0 run build
