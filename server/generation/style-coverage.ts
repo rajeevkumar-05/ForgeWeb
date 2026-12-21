@@ -106,3 +106,21 @@ export function undefinedClassIssues(files:Array<{path:string;content:string}>,p
   const shown=missing.slice(0,40).join(', ')+(missing.length>40?`, and ${missing.length-40} more`:'');
   return [`${path}: className uses ${missing.length} class${missing.length===1?'':'es'} that ${STYLESHEET} does not define: ${shown}. Use only the stylesheet classes listed in the request, or inline styles with its CSS variables`];
 }
+
+/**
+ * Undefined classes an edit introduces. Classes the project already used are ignored,
+ * so a project generated before the class check existed can still be edited.
+ */
+export function addedUndefinedClassIssues(before:Array<{path:string;content:string}>,after:Array<{path:string;content:string}>,modified:string[]):string[]{
+  const defined=definedStylesheetClasses(after);
+  if(!defined)return [];
+  const known=new Set(defined);
+  for(const file of after)if(file.path!==STYLESHEET&&file.path.endsWith('.css'))for(const name of stylesheetClassNames(file.content))known.add(name);
+  // A class that had a rule before and lost it in this edit is a new gap, so only undefined ones are excused.
+  const definedBefore=new Set(definedStylesheetClasses(before)??[]);
+  for(const file of before)if(file.path.endsWith('.tsx'))for(const name of sourceClassNames(file.content))if(!definedBefore.has(name))known.add(name);
+  return modified.filter(path=>path.endsWith('.tsx')).flatMap(path=>{
+    const missing=sourceClassNames(after.find(file=>file.path===path)?.content??'').filter(name=>!known.has(name));
+    return missing.length?[`${path}: the edit adds className values that ${STYLESHEET} does not define: ${missing.slice(0,40).join(', ')}. Use defined classes or add matching rules to ${STYLESHEET}`]:[];
+  });
+}

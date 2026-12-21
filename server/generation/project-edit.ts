@@ -1,5 +1,6 @@
 import type {GeneratedFile,MasterSpecification} from '../domain.ts';
 import {ApiError,digest,safePath} from '../lib.ts';
+import {definedStylesheetClasses} from './style-coverage.ts';
 export type EditContext={paths:string[];snippets:Array<{path:string;content:string}>};
 export type EditRequest={prompt:string;files:GeneratedFile[];context:EditContext};
 export type EditPatch={status:'edited'|'needs_context';message:string;edits:Array<{path:string;before:string;after:string}>};
@@ -7,9 +8,11 @@ export const editSchema={type:'object',properties:{status:{type:'string',enum:['
 const CANONICAL_BINDINGS=['frontend/src/lib/contracts.ts','backend/app/schemas/generated_contracts.py'];
 const editable=(path:string)=>/^(frontend\/src\/[\w/.-]+\.(?:tsx?|jsx?|css)|frontend\/preview\.html|backend\/(?:app|tests)\/[\w/.-]+\.py|shared\/api-contract\.json|INTERACTIONS\.md)$/.test(path)&&!path.split('/').some(part=>part==='..'||part==='node_modules'||part.startsWith('.'));
 export function editPrompt(spec:MasterSpecification,request:EditRequest):string{
+ const classes=definedStylesheetClasses(request.files);
  return ['Edit the existing customer application, not ForgeWeb. Implement the requested behavior; never substitute a restyled template. Preserve unrelated behavior, API boundaries, authentication and persistent data. Do not claim tests passed.',
- 'Return exact string replacements in edits. For an existing file, before must match exactly once in its current source. Empty before is permitted ONLY to create a new source file. No file deletions, environment/credential files, database files or package/toolchain changes. Use only supplied source; if it is insufficient, return needs_context with an explanation and no edits. Return edited only for actual behavioral/source changes, never empty or no-op edits. Keep changes small and contract-matched across React and FastAPI. Update the self-contained preview when its UI changes.',
+ 'Return exact string replacements in edits. For an existing file, before must match exactly once in its current source. Empty before is permitted ONLY to create a new source file. No file deletions, environment/credential files, database files or package/toolchain changes. Use only supplied source; if it is insufficient, return needs_context with an explanation and no edits. Return edited only for actual behavioral/source changes, never empty or no-op edits. Keep changes small and contract-matched across React and FastAPI. If any file under frontend/src changes, also edit frontend/preview.html to match in the same response; a frontend change without a preview change is rejected.',
  ...(request.files.some(f=>f.path==='shared/application-schema.json')?[`Never edit ${CANONICAL_BINDINGS.join(' or ')}: they are generated from shared/application-schema.json. Fix the files that import them.`]:[]),
+ ...(classes?.length?[`frontend/src/styles.css defines only these CSS classes: ${classes.join(' ')}. New or changed className values must use them, reuse the file's existing ones, or come with a matching rule added to frontend/src/styles.css; an undefined new class is rejected.`]:[]),
  JSON.stringify({product:spec.productName,request:request.prompt,requirements:spec.requirements.map(r=>({id:r.id,title:r.title})),apiRoutes:spec.architecture.backend.routes,files:request.files.map(f=>({path:f.path,digest:f.digest,characters:f.content.length})),source:request.context.snippets})].join('\n\n');
 }
 export function applyEditPatch(files:GeneratedFile[],raw:unknown,requirementIds:string[]):{files:GeneratedFile[];modifiedFiles:string[]}{

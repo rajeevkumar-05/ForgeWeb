@@ -96,3 +96,22 @@ test('an AI edit sends the selected files whole to the editor',async()=>{
     for(const snippet of requests[0].snippets)assert.equal(snippet.content,files.find(item=>item.path===snippet.path)!.content);
   }finally{store.close();await rm(dir,{recursive:true,force:true});}
 });
+
+test('the edit prompt states the preview rule and lists the classes the stylesheet defines',async()=>{
+  const {editPrompt}=await import('../generation/project-edit.ts');
+  const files=project(),spec={productName:'TaskPulse',requirements:[],architecture:{backend:{routes:[]}}} as never;
+  const prompt=editPrompt(spec,{prompt:'Add CSV export',files,context:{paths:[],snippets:[]}});
+  assert.match(prompt,/a frontend change without a preview change is rejected/);
+  assert.match(prompt,/defines only these CSS classes: app-header\./);
+});
+
+test('an edit may not add undefined classes, but gaps the project already had are not held against it',async()=>{
+  const {addedUndefinedClassIssues}=await import('../generation/style-coverage.ts');
+  const styles='frontend/src/styles.css',page='frontend/src/pages/Page.tsx';
+  const view=(classes:string)=>({path:page,content:`export function Page(){return <main className="${classes}"/>;}`});
+  const before=[{path:styles,content:'.button{color:red}'},view('button old-gap')];
+  assert.deepEqual(addedUndefinedClassIssues(before,[before[0],view('button old-gap')],[page]),[]);
+  assert.match(addedUndefinedClassIssues(before,[before[0],view('button old-gap export-button')],[page]).join(),/Page\.tsx: .*does not define: export-button\./);
+  assert.deepEqual(addedUndefinedClassIssues(before,[{path:styles,content:'.button{color:red}.export-button{color:blue}'},view('button old-gap export-button')],[page]),[]);
+  assert.match(addedUndefinedClassIssues(before,[{path:styles,content:'.other{color:red}'},view('button old-gap')],[page]).join(),/define: button\./,'removing a rule still in use is a new gap');
+});
