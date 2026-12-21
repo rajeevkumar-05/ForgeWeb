@@ -138,3 +138,19 @@ test('Gemini retries only routes.py with the exact contract violation, then acce
   assert.match(prompts[4],/breaks the canonical API contract.*POST \/api\/items must declare status_code=201, not 200/);
   assert.match(result.files[3].content,/HTTP_201_CREATED/);
 });
+
+test('a literal route declared after a parameter route that swallows it is reported',async()=>{
+  const read=(path:string,name:string)=>`@router.get("${path}")\ndef ${name}(id: str = ""):\n    return {}\n\n`;
+  const schemaRoutes={models:{},routes:[{method:'GET',path:'/api/tasks/{id}',successStatus:200},{method:'GET',path:'/api/tasks/metrics',successStatus:200}]} as unknown as ApplicationSchema;
+  const run=(body:string)=>backendContractIssues('backend/app/api/routes.py',[{path:'backend/app/api/routes.py',content:`from fastapi import APIRouter\nrouter = APIRouter(prefix="/api")\n\n${body}`}],schemaRoutes);
+  assert.deepEqual(await run(read('/tasks/{id}','one')+read('/tasks/metrics','metrics')),['routes.py: GET /api/tasks/metrics is declared after GET /api/tasks/{id}, which already matches it; declare /api/tasks/metrics first']);
+  assert.deepEqual(await run(read('/tasks/metrics','metrics')+read('/tasks/{id}','one')),[]);
+  assert.deepEqual(await run(read('/tasks/{id:int}','one')+read('/tasks/metrics','metrics')),[],'a typed convertor does not match the literal');
+});
+
+test('the Docker verifier reads a literal route as itself, not as a parameter value',{skip:process.env.FORGEWEB_RUN_CONTAINER_TESTS!=='1'},async()=>{
+  const start=schemaWorkflowVerification.indexOf('def matching_route('),end=schemaWorkflowVerification.indexOf('def equal_json(');assert.ok(start>0&&end>start);
+  const code=`import re\nfrom urllib.parse import urlsplit\nroutes=[{'method':'GET','path':'/api/tasks/{id}'},{'method':'GET','path':'/api/tasks/metrics'}]\n${schemaWorkflowVerification.slice(start,end)}\nprint(matching_route('GET','/api/tasks/metrics')['path'],matching_route('GET','/api/tasks/7')['path'])`;
+  const {stdout}=await execute('docker',['run','--rm','--network','none','python:3.12-slim','python','-c',code],{timeout:60000});
+  assert.equal(stdout.trim(),'/api/tasks/metrics /api/tasks/{id}');
+});

@@ -11,11 +11,23 @@ const invalid=(message:string):never=>{throw new ApiError(422,'APPLICATION_SCHEM
 const reserved=new Set('class def import from None True False return pass raise if else elif try except finally for while with as assert lambda yield await async del global nonlocal and or not in is break continue match case type interface enum extends implements export default function const let var new null true false number string boolean any unknown never object model_config model_fields model_dump model_validate ContractModel BaseModel ConfigDict Field Literal field_validator model_serializer'.split(' '));
 const identifier=(value:string)=>/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value)&&!reserved.has(value);
 function object(value:unknown,label:string):Record<string,unknown>{if(!value||typeof value!=='object'||Array.isArray(value))invalid(`${label} must be an object.`);return value as Record<string,unknown>;}
-function keys(value:Record<string,unknown>,allowed:string[],label:string){if(Object.keys(value).some(key=>!allowed.includes(key)))invalid(`${label} contains unsupported keys.`);}
+function keys(value:Record<string,unknown>,allowed:string[],label:string){const extra=Object.keys(value).filter(key=>!allowed.includes(key));if(extra.length)invalid(`${label} contains unsupported keys: ${extra.slice(0,5).map(key=>key.slice(0,40)).join(', ')}. Allowed keys: ${allowed.join(', ')}.`);}
 function pointer(value:unknown):value is string{return typeof value==='string'&&value.length<=500&&(value===''||/^\/(?:[^~]|~[01])*$/.test(value));}
 function primitive(type:string,value:unknown){return type==='integer'?Number.isSafeInteger(value):type==='number'?typeof value==='number'&&Number.isFinite(value):typeof value===type;}
 const methods=['GET','POST','PUT','PATCH','DELETE'];
 function normalizedPath(path:string){return path.replace(/\{\{[A-Za-z][A-Za-z0-9_]*\}\}|\{[A-Za-z][A-Za-z0-9_]*\}|:[A-Za-z][A-Za-z0-9_]*/g,'{}').split('?')[0];}
+/**
+ * The declared route a workflow step calls. An exact path wins, so /api/tasks/metrics is
+ * never read as /api/tasks/{id}. A literal ID (/api/tasks/999999) is accepted only where
+ * an error status is expected: a real record's ID must come from a captured response.
+ */
+function stepRouteKey(step:Record<string,unknown>,routeKeys:Set<string>):string|undefined{
+ const key=String(step.method)+' '+normalizedPath(String(step.path));
+ if(routeKeys.has(key))return key;
+ if(Number(step.expectedStatus)<400)return undefined;
+ const parts=key.split('/');
+ return [...routeKeys].filter(route=>{const template=route.split('/');return template.length===parts.length&&template.every((part,index)=>part==='{}'?parts[index]!=='':part===parts[index]);}).sort((a,b)=>a.split('{}').length-b.split('{}').length)[0];
+}
 function validPath(path:unknown,template=false):path is string{return typeof path==='string'&&path.length<=300&&/^\/api\/[A-Za-z0-9_/.-]+(?:\?[^#\s]*)?$/.test(path.replace(template?/\{\{[A-Za-z][A-Za-z0-9_]*\}\}/g:/\{[A-Za-z][A-Za-z0-9_]*\}/g,'id'))&&!path.includes('..')&&!path.includes('//')&&(template||!path.includes('?'));}
 function jsonValue(value:unknown,depth=0):boolean {if(depth>8)return false;if(value===null||typeof value==='boolean'||typeof value==='string'&&value.length<=4000||typeof value==='number'&&Number.isFinite(value))return true;if(Array.isArray(value))return value.length<=100&&value.every(item=>jsonValue(item,depth+1));if(value&&typeof value==='object')return Object.keys(value).length<=100&&Object.entries(value).every(([key,item])=>key!=='__proto__'&&key!=='constructor'&&jsonValue(item,depth+1));return false;}
 function validateExample(models:ApplicationSchema['models'],modelName:string,value:unknown,depth=0):void{
@@ -62,14 +74,16 @@ export function validateApplicationSchema(raw:unknown,approvedRoutes?:string[]):
  if(!Array.isArray(root.workflows)||!root.workflows.length||root.workflows.length>20)invalid('Provide 1–20 independent workflows.');
  const covered=new Set<string>();
  for(const rawWorkflow of root.workflows as unknown[]){const workflow=object(rawWorkflow,'workflow');keys(workflow,['name','steps'],'workflow');if(typeof workflow.name!=='string'||!workflow.name.trim()||workflow.name.length>100||!Array.isArray(workflow.steps)||!workflow.steps.length||workflow.steps.length>40)invalid('Invalid workflow.');const captured=new Set<string>();let assertions=0;
-  for(const rawStep of workflow.steps as unknown[]){const step=object(rawStep,'step');keys(step,['method','path','body','expectedStatus','assertions','capture'],'step');if(!methods.includes(String(step.method))||!validPath(step.path,true)||!Number.isInteger(step.expectedStatus)||Number(step.expectedStatus)<200||Number(step.expectedStatus)>599)invalid('Invalid workflow step.');const key=String(step.method)+' '+normalizedPath(String(step.path));if(!routeKeys.has(key))invalid('Workflow targets an undeclared route.');if(step.body!==undefined&&!jsonValue(step.body))invalid('Workflow body is not bounded JSON.');for(const variable of JSON.stringify([step.path,step.body,step.assertions]).matchAll(/\{\{([A-Za-z][A-Za-z0-9_]*)\}\}/g))if(!captured.has(variable[1]))invalid(`Variable ${variable[1]} used before capture.`);
+  for(const rawStep of workflow.steps as unknown[]){const step=object(rawStep,'step');keys(step,['method','path','body','expectedStatus','assertions','capture'],'step');if(!methods.includes(String(step.method))||!validPath(step.path,true)||!Number.isInteger(step.expectedStatus)||Number(step.expectedStatus)<200||Number(step.expectedStatus)>599)invalid('Invalid workflow step.');const key=stepRouteKey(step,routeKeys);if(!key)invalid(`Workflow targets an undeclared route: ${String(step.method)} ${String(step.path).slice(0,120)}.`);if(step.body!==undefined&&!jsonValue(step.body))invalid('Workflow body is not bounded JSON.');for(const variable of JSON.stringify([step.path,step.body,step.assertions]).matchAll(/\{\{([A-Za-z][A-Za-z0-9_]*)\}\}/g))if(!captured.has(variable[1]))invalid(`Variable ${variable[1]} used before capture.`);
    if(!Array.isArray(step.assertions)||step.assertions.length>30)invalid('Step assertions must be an array.');for(const rawAssertion of step.assertions as unknown[]){const assertion=object(rawAssertion,'assertion');keys(assertion,['pointer','equals','exists'],'assertion');if(!pointer(assertion.pointer)||Object.hasOwn(assertion,'equals')===Object.hasOwn(assertion,'exists')||assertion.exists!==undefined&&typeof assertion.exists!=='boolean'||Object.hasOwn(assertion,'equals')&&!jsonValue(assertion.equals))invalid('Use a JSON pointer and exactly one equals/exists assertion.');assertions++;}
    if(step.capture!==undefined){const capture=object(step.capture,'capture');if(Object.keys(capture).length>20)invalid('Too many captures.');for(const [name,path] of Object.entries(capture)){if(!identifier(name)||!pointer(path)||captured.has(name))invalid('Invalid or duplicate capture.');captured.add(name);}}
-   if(Number(step.expectedStatus)>=200&&Number(step.expectedStatus)<300){const route=(routes as unknown as SchemaRoute[]).find(route=>route.method+' '+normalizedPath(route.path)===key)!;if(step.expectedStatus!==route.successStatus)invalid('Successful workflow status disagrees with its route.');if(route.requestModel)validateExample(models as ApplicationSchema['models'],route.requestModel,step.body);covered.add(key);}
+   if(Number(step.expectedStatus)>=200&&Number(step.expectedStatus)<300){const route=(routes as unknown as SchemaRoute[]).find(route=>route.method+' '+normalizedPath(route.path)===key)!;if(step.expectedStatus!==route.successStatus)invalid('Successful workflow status disagrees with its route.');if(route.requestModel)validateExample(models as ApplicationSchema['models'],route.requestModel,step.body);covered.add(key!);}
   }
-  if(!assertions)invalid('Each workflow needs response assertions, not status checks alone.');
+  // For a workflow of rejected requests only, the error status is the whole result.
+  const rejections=(workflow.steps as Array<Record<string,unknown>>).every(step=>Number(step.expectedStatus)>=400);
+  if(!assertions&&!rejections)invalid('Each workflow needs response assertions, not status checks alone.');
  }
- if([...routeKeys].some(key=>!covered.has(key)))invalid('Every approved route needs a successful workflow step.');
+ const uncovered=[...routeKeys].filter(key=>!covered.has(key));if(uncovered.length)invalid(`Every approved route needs a successful workflow step. Missing: ${uncovered.slice(0,8).join(', ')}.`);
  return structuredClone(root) as ApplicationSchema;
 }
 

@@ -77,7 +77,8 @@ def substitute(value,variables):
     return re.sub(r'\{\{([A-Za-z][A-Za-z0-9_]*)\}\}',replace,value)
 def matching_route(method,path):
     pathname=urlsplit(path).path
-    for route in routes:
+    # Fewest parameters first: /api/tasks/metrics is its own route, not /api/tasks/{id}.
+    for route in sorted(routes,key=lambda item:item['path'].count('{')):
         pattern=re.sub(r'\\\{[^{}]+\\\}',r'[^/]+',re.escape(route['path']))
         if route['method']==method and re.fullmatch(pattern,pathname): return route
     raise AssertionError('Workflow targets an undeclared route')

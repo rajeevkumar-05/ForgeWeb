@@ -92,8 +92,18 @@ def body_shapes(node,path_names):
         if kind and SCALAR.fullmatch(kind): continue
         result.append(kind)
     return result
+def shadowed_routes(ordered):
+    # FastAPI serves the first declared match, so GET /tasks/{id} above GET /tasks/metrics
+    # receives 'metrics' as an id. Typed convertors ({id:int}) do not match it; not judged.
+    issues=[]
+    for index,(method,path) in enumerate(ordered):
+        for earlier_method,earlier in ordered[:index]:
+            if earlier_method!=method or earlier==path or ':' in earlier or '{' not in earlier: continue
+            if re.fullmatch(re.sub(r'\\\{[^{}]+\\\}','[^/{}]+',re.escape(earlier)),path):
+                issues.append('routes.py: '+method+' '+path+' is declared after '+method+' '+earlier+', which already matches it; declare '+path+' first');break
+    return issues
 def declared_routes(rtree):
-    prefixes={};declared={};dynamic=False
+    prefixes={};declared={};ordered=[];dynamic=False
     for node in ast.walk(rtree):
         if isinstance(node,ast.Assign) and callee(node.value)=='APIRouter':
             options={k.arg:k.value for k in node.value.keywords if k.arg}
@@ -110,8 +120,8 @@ def declared_routes(rtree):
                 if owner not in prefixes or prefixes[owner] is None or path is None: dynamic=True;continue
                 # OpenAPI drops Starlette path convertors: /items/{id:int} is served as /items/{id}.
                 full=re.sub(r'\{([A-Za-z_][A-Za-z0-9_]*):[^{}]+\}',r'{\1}',prefixes[owner]+path)
-                declared[(decorator.func.attr.upper(),full)]=(node,options)
-    return declared,dynamic
+                declared[(decorator.func.attr.upper(),full)]=(node,options);ordered.append((decorator.func.attr.upper(),prefixes[owner]+path))
+    return declared,dynamic,ordered
 def route_issues(declared,include):
     issues=[];missing=0
     for route in routes:
@@ -142,13 +152,13 @@ def route_issues(declared,include):
     return issues,missing
 routes_tree=parse('backend/app/api/routes.py')
 if routes and routes_tree and target in ('backend/app/api/routes.py','backend/app/main.py'):
-    declared,dynamic=declared_routes(routes_tree)
+    declared,dynamic,ordered=declared_routes(routes_tree)
     if not dynamic:
         # main.py is generated after routes.py; judge routes.py with whichever include
         # prefix ('' or '/api') serves the most canonical paths, then hold main.py to it.
         options={include:route_issues(declared,include) for include in ('','/api')}
         best=min(options,key=lambda include:(options[include][1],include!=''))
-        if target=='backend/app/api/routes.py': errors+=options[best][0]
+        if target=='backend/app/api/routes.py': errors+=options[best][0]+shadowed_routes(ordered)
         else:
             includes=set()
             for node in ast.walk(tree):
