@@ -9,7 +9,7 @@ import { generationProviderOrError } from "./server/providers/generation-provide
 import { createStitchDesignerFromEnv } from "./server/providers/stitch-design.ts";
 import { McpConnections } from './server/mcp-connections.ts';
 import {ProjectRuntime} from './server/project-runtime.ts';
-import { describeConfiguration } from './server/config.ts';
+import { describeConfiguration, loadServerEnvironment } from './server/config.ts';
 import { serverGenerationEvidence } from './server/providers/generation-evidence.ts';
 
 function forgeWebDevApi(environment: Record<string, string>): Plugin {
@@ -20,6 +20,10 @@ function forgeWebDevApi(environment: Record<string, string>): Plugin {
     async closeBundle(){await projectRuntime?.shutdown();},
     configureServer(server) {
       handler ??= (async () => {
+        // Same as server/index.ts: settings read from process.env, such as
+        // FORGEWEB_PYTHON_EXECUTABLE, must work from .env.local here too. Vite's loadEnv
+        // only returns them, and a backend check without Python fails a paid build.
+        loadServerEnvironment();
         const store = new JsonStore(resolve(process.cwd(), environment.FORGEWEB_DATA_DIR ?? ".forgeweb-data"));
         await store.initialize();
         const dataDirectory=resolve(process.cwd(), environment.FORGEWEB_DATA_DIR ?? ".forgeweb-data");
