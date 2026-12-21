@@ -838,6 +838,7 @@ export class BuildWorkflow {
       if (specification.crud) {
         files = crudFiles(specification);
       } else if (this.generationProvider && specification.generator?.mode !== "deterministic") {
+        await this.workspace.assertValidatorReady();
         let repaired = false;
         const provider = this.generationProvider;
         const progress = async (detail: string) => { await this.stage(buildId, "generating", detail); };
@@ -942,6 +943,7 @@ export class BuildWorkflow {
       const maxRepairs = this.options.maxRepairAttempts ?? 3;
       let unfixed: string[] | undefined;
       for (let attempt = 1; attempt <= maxRepairs && checks.some((check) => check.status === 'failed') && !specification.crud && specification.generator?.mode !== 'deterministic' && this.generationProvider?.edit; attempt++) {
+        await this.workspace.assertValidatorReady();
         const failed = checks.find((check) => check.status === 'failed')!;
         await this.store.mutate((database) => { database.builds[buildId].validationChecks = checks; });
         await this.stage(buildId, "validating", `${failed.name} failed. Targeted repair ${attempt}/${maxRepairs}: sending only the failing evidence and affected files.`);

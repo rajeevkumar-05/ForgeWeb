@@ -27,12 +27,11 @@ No Gemini request was made. Every result below is from mocked tests or offline D
 
 ## Open problems
 - The stylesheet fix (Phase 4, item 1) is tested only with mocks. A paid rebuild must show that Gemini follows the class list and that the shell and modal render styled. TaskPulse Flow itself is unchanged and still renders its top bar and task form unstyled.
-- The class check covers staged Gemini and Sol generation only. AI follow-up edits (`project-edit.ts`) and the free-tier gateway path (`freellmapi`) can still add classes that `styles.css` does not define. An edit check would have to judge only newly added classes, because existing projects already contain undefined ones.
+- The free-tier gateway path (`freellmapi`) can still generate classes that `styles.css` does not define. Staged generation and AI edits are checked.
 - The paid follow-up edit test ("Add CSV export of the task list") has not been run. The user approved it; it waits for a final "go" after the edit-context fix (`04df3b0`).
-- AI edits fail without a repair attempt when a `frontend/src/` change leaves `frontend/preview.html` unchanged (`EDIT_PREVIEW_REQUIRED` in `project-workspace.ts`). The rule also applies to non-visual changes such as `lib/api.ts`. Proposed, not made: require the preview change only for `.tsx`, `.jsx` and `.css` changes, and send a missing preview change through the targeted repair loop instead of rejecting at once. Waiting for the user's decision.
+- AI edits fail without a repair attempt when a `frontend/src/` change leaves `frontend/preview.html` unchanged (`EDIT_PREVIEW_REQUIRED`). The edit prompt now states this rule. Still proposed, not made: require the preview change only for `.tsx`, `.jsx` and `.css` changes, and repair a missing one instead of rejecting. Waiting for the user's decision.
 - Gemini backend files keep a fixed 4,096-token cap with no truncation retry. A truncated backend file stops the build (resumable). It did not happen in the live run.
 - Frontend files may still declare their own DTOs with canonical names. TypeScript in the Docker verifier catches incompatible ones only at the end.
-- The `concurrent SQLite transactions` test flake is unfixed. In Phase 4 it failed in two of three full runs by hitting its 30-second WSL timeout; on its own it passes in about 5 seconds.
 - TaskPulse Flow's project status still reads `validation_failed`. Export validation set it before `f319896` fixed the export check; version 1 itself passed. Running export validation again should set it to `ready_to_export`.
 
 ## Phase 2: one paid build, only after the user says "go"
@@ -95,6 +94,8 @@ Prices from Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3
 
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
+
+- 2026-12-22, Phase 4 (offline, continued). No Gemini calls. (1) Docker is checked before every paid generation, repair and edit. Before, a stopped Docker looked like a failed validation and was sent to the model for repair. (2) The edit prompt states that a `frontend/src` change must also change `preview.html`, and lists the stylesheet's classes; an edit that adds an undefined class fails validation and gets the targeted repair, while gaps the project already had are ignored. (3) The SQLite concurrency flake: under WSL its database was on the Windows drive mount, whose file locking is slow. It now uses Python's temporary directory, same assertions, 0.3 s instead of 5-30 s. Tests: 342, 335 pass, 6 skipped (Docker was off), 1 known FastAPI failure; typecheck and build pass. An offline dry run of "Add CSV export of the task list" on TaskPulse Flow sends the Task Explorer page, `preview.html`, `api.ts` and `routes.py` whole: 96 KB, about 28,000-33,000 input tokens. Next: start Docker, get the user's "go", then run that edit.
 
 - 2026-12-17, Phase 4 (offline, continued). The user approved only the CSV export edit. Before sending it I found that edits without Graphify got almost no relevant source, and fixed it in `04df3b0`. No Gemini calls. Tests: 338, 331 pass, 6 skipped, 1 known FastAPI failure; typecheck and build pass. Next: after the user's "go", back up `.forgeweb-data`, start the server with Gemini forced (`FORGEWEB_GENERATION_MODE=gemini`, `FORGEWEB_FREELLMAPI_ENABLED=false`, model `gemini-3.8-flash`) and the limits above, and run "Add CSV export of the task list" on TaskPulse Flow. Also pending: the user's decision on the preview rule.
 

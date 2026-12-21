@@ -16,6 +16,7 @@ import { ProjectGraphify } from './project-graphify.ts';
 import { buildCodeMap, type CodeMap } from './project-code-map.ts';
 import { dirname, join } from 'node:path';
 import {sourceValidation,versionSourceHash} from './version-validation.ts';
+import {addedUndefinedClassIssues} from './generation/style-coverage.ts';
 import type {ApplicationGenerationProvider} from './providers/generation-provider.ts';
 import {applyEditPatch} from './generation/project-edit.ts';
 import {selectEditContext} from './generation/edit-context.ts';
@@ -353,7 +354,13 @@ export class ProjectWorkspaceService {
     while (this.codeMaps.size > 16) this.codeMaps.delete(this.codeMaps.keys().next().value!);
     return map;
   }
-  setCompiler(compiler:(files:GeneratedFile[])=>Promise<ValidationCheck>){this.compiler=compiler;}
+  private validatorReady?: () => Promise<void>;
+  setCompiler(compiler:(files:GeneratedFile[])=>Promise<ValidationCheck>,ready?:()=>Promise<void>){this.compiler=compiler;this.validatorReady=ready;}
+  /**
+   * Called before every paid request whose result needs the isolated validator. A stopped
+   * Docker would otherwise look like broken source and be sent to the model for repair.
+   */
+  async assertValidatorReady():Promise<void>{await this.validatorReady?.();}
   async verifyGenerated(files:GeneratedFile[]):Promise<ValidationCheck|undefined>{return this.compiler?.(files);}
 
   async getReady(projectId: string): Promise<ProjectWorkspace> {
@@ -474,17 +481,18 @@ export class ProjectWorkspaceService {
       if(ai&&/implement|search|filter|checkout|login|signup|endpoint|backend|api|booking|reservation/i.test(prompt)&&!result.modifiedFiles.some(path=>/\.(?:tsx?|jsx?|py)$/.test(path)))throw new ApiError(422,'EDIT_BEHAVIOR_REQUIRED','A functionality request cannot be accepted as CSS or preview-only changes. No files were saved.');
       if(ai&&result.modifiedFiles.some(path=>path.startsWith('frontend/src/'))&&!result.modifiedFiles.includes('frontend/preview.html'))throw new ApiError(422,'EDIT_PREVIEW_REQUIRED','AI frontend changes must update the self-contained preview too. No files were saved.');
     };
-    const check=async(files:GeneratedFile[])=>{
+    const check=async(files:GeneratedFile[],modified:string[])=>{
       const result = validateStoredProject(files);
       result.push(...await sourceValidation(files));
+      if(ai){const issues=addedUndefinedClassIssues(workspace.files,files,modified);result.push({id:id('check'),name:'Styles for edited components',status:issues.length?'failed':'passed',evidence:issues.length?issues.join('\n'):'Every class this edit adds is defined in the generated stylesheet.'});}
       if(result.every(item=>item.status==='passed')&&ai&&this.compiler)result.push(await this.compiler(files));
       return result;
     };
     let editorCalls=0;
-    const callEditor=(request:Parameters<NonNullable<ApplicationGenerationProvider['edit']>>[1])=>{editorCalls++;return withUsage(usage,()=>this.editor!.edit!(workspace.specification!,request));};
+    const callEditor=async(request:Parameters<NonNullable<ApplicationGenerationProvider['edit']>>[1])=>{await this.assertValidatorReady();editorCalls++;return withUsage(usage,()=>this.editor!.edit!(workspace.specification!,request));};
     let candidate = ai?applyEditPatch(workspace.files,await callEditor({prompt:editRequestPrompt(prompt,workspace.specification!),files:workspace.files,context}),requirementIds):applyScopedEdit(workspace.files, prompt);
     guard(candidate);
-    let checks = await check(candidate.files);
+    let checks = await check(candidate.files,candidate.modifiedFiles);
     // Targeted repair of the AI edit itself: the failing evidence and the files the
     // edit touched go back to the editor (at most two more attempts). The previous
     // version stays current unless a repaired candidate passes every check.
@@ -499,7 +507,7 @@ export class ProjectWorkspaceService {
         const merged={files:repaired.files,modifiedFiles:[...new Set([...candidate.modifiedFiles,...repaired.modifiedFiles])]};
         guard(merged);
         candidate=merged;
-        checks=await check(candidate.files);
+        checks=await check(candidate.files,candidate.modifiedFiles);
       }catch(error){
         // Another attempt would repeat the same paid request against the same checks.
         if(candidate===previous)unchanged=error instanceof Error?error.message:'The repair could not be applied.';

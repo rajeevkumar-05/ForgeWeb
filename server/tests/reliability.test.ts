@@ -253,3 +253,25 @@ test('generated paths cannot escape the project root, including Windows drive le
   assert.equal(safePath('/frontend/src/App.tsx'),'frontend/src/App.tsx');
   assert.equal(safePath('backend\\app\\main.py'),'backend/app/main.py');
 });
+
+test('no paid generation, repair or edit request is made while the validator is unavailable',async()=>{
+  const {directory,store,buildId}=await approvedAiBuild();
+  try{
+    let generations=0,edits=0,ready=false,readyChecks=0,passes=false;
+    const provider:ApplicationGenerationProvider={id:'openai',mode:'ai',model:'offline',async plan(){throw Error('Unexpected planning call');},async generate(input){generations++;return generateDeterministicFiles(input);},async edit(_input,request){edits++;return previewPatch(request.files,`edit-${edits}`);}};
+    const workflow=new BuildWorkflow(store,0,provider);
+    const unavailable=()=>Object.assign(new Error('Docker is not ready'),{status:503,code:'VALIDATOR_UNAVAILABLE'});
+    workflow.workspace.setCompiler(async()=>({id:'verify',name:'Isolated frontend and backend verification',status:passes?'passed':'failed',evidence:'frontend/preview.html: broken'}),async()=>{readyChecks++;if(!ready)throw unavailable();});
+    await workflow.confirm(buildId);let view=await wait(workflow,buildId,['completed','failed']);
+    assert.equal(view.status,'failed');assert.equal(generations,0,'generation waits for the validator');assert.equal(edits,0);
+    // Docker stops after generation: the failed check must not be sent to the model as broken source.
+    workflow.workspace.setCompiler(async()=>{ready=false;return {id:'verify',name:'Isolated frontend and backend verification',status:'failed',evidence:'Docker run failed'};},async()=>{if(!ready)throw unavailable();});
+    ready=true;await workflow.retry(buildId);view=await wait(workflow,buildId,['completed','failed']);
+    assert.equal(view.status,'failed');assert.equal(generations,1);assert.equal(edits,0,'an unavailable validator is not repaired by the model');
+    // Once it is back, the same build completes and follow-up edits check it too.
+    passes=true;workflow.workspace.setCompiler(async()=>({id:'verify',name:'Isolated frontend and backend verification',status:'passed',evidence:'ok'}),async()=>{if(!ready)throw unavailable();});
+    ready=true;await workflow.retry(buildId);view=await wait(workflow,buildId,['completed','failed']);assert.equal(view.status,'completed',view.error?.message);
+    ready=false;await assert.rejects(workflow.workspace.edit(view.projectId,'Change the preview wording.'),{code:'VALIDATOR_UNAVAILABLE'});assert.equal(edits,0,'the edit request was not sent');
+    assert.ok(readyChecks>0);
+  }finally{store.close();await rm(directory,{recursive:true,force:true});}
+});

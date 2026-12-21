@@ -56,9 +56,18 @@ export class ProjectRuntime {
   private environment:Record<string,string|undefined>;
   private partials=new Map<string,{hash:string;root:string}>();
   private partialBusy=new Set<string>();
-  constructor(workspace:ProjectWorkspaceService,dataDirectory:string,environment:Record<string,string|undefined>=process.env){this.workspace=workspace;this.dataDirectory=dataDirectory;this.environment=environment;workspace.setCompiler?.(files=>this.compile(files));}
+  constructor(workspace:ProjectWorkspaceService,dataDirectory:string,environment:Record<string,string|undefined>=process.env){this.workspace=workspace;this.dataDirectory=dataDirectory;this.environment=environment;workspace.setCompiler?.(files=>this.compile(files),()=>this.assertValidatorReady());}
   private async docker(args:string[],timeout=30_000):Promise<string>{
     return new Promise((resolveResult,reject)=>execFile('docker',args,{windowsHide:true,timeout,maxBuffer:512*1024},(error,stdout,stderr)=>error?reject(new ApiError(503,'RUNTIME_DOCKER_FAILED',`Docker ${args[0]} failed or timed out. ${String(redactStorage(stderr+'\n'+stdout)).slice(0,1500)}`)):resolveResult((stdout+(args[0]==='logs'?stderr:'')).trim())));
+  }
+  /** Throws before a paid request when Docker or a prepared dependency volume is unavailable. */
+  private async assertValidatorReady():Promise<void>{
+    try{
+      await this.docker(['version','--format','{{.Server.Version}}']);
+      for(const volume of [this.environment.FORGEWEB_RUNTIME_NODE_VOLUME??'forgeweb-runtime-node-deps-v1',this.environment.FORGEWEB_RUNTIME_PYTHON_VOLUME??'forgeweb-runtime-python-deps-v1'])await this.docker(['volume','inspect',volume,'--format','{{.Name}}']);
+    }catch(error){
+      throw new ApiError(503,'VALIDATOR_UNAVAILABLE',`Docker is not ready to validate generated code, so no paid model request was made. Start Docker (and run "npm run runtime:prepare" once if the runtime volumes are missing), then try again. ${error instanceof Error?error.message.slice(0,300):''}`);
+    }
   }
   private volume(projectId:string){return `forgeweb-app-${digest(projectId).slice(7,31)}-data`;}
   private crudDatabase(projectId: string) { return resolve(this.dataDirectory, 'crud-data', digest(projectId).slice(7) + '.sqlite'); }
