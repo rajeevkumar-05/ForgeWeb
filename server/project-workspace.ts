@@ -20,7 +20,7 @@ import {addedUndefinedClassIssues} from './generation/style-coverage.ts';
 import {inlineScriptIssues} from './generation/source-syntax.ts';
 import type {ApplicationGenerationProvider} from './providers/generation-provider.ts';
 import {applyEditPatch} from './generation/project-edit.ts';
-import {selectEditContext} from './generation/edit-context.ts';
+import {missingContextPaths,selectEditContext} from './generation/edit-context.ts';
 import { crudSourceCheck, verifyCrudFiles } from './crud/application.ts';
 import { affectedPaths, repairPrompt } from './generation/repair-loop.ts';
 import { emptyUsage, withUsage, type UsageTotals } from './providers/usage.ts';
@@ -473,7 +473,7 @@ export class ProjectWorkspaceService {
     if (workspace.specification?.crud) throw new ApiError(422, 'CRUD_EDIT_UNSUPPORTED', 'Define changed collections in a new CRUD prompt. This version retains its approved data contract.');
     const originalHash=versionSourceHash(workspace.files),originalVersion=workspace.currentVersion.id;
     if(this.editor?.edit&&!this.compiler)throw new ApiError(503,'EDIT_VALIDATOR_UNAVAILABLE','The isolated compiler must be available before AI edits can run. No provider request was made.');
-    const context=await this.editContext(projectId,workspace.currentVersion.id,workspace.files,prompt);
+    let context=await this.editContext(projectId,workspace.currentVersion.id,workspace.files,prompt);
     const usage=emptyUsage();
     const ai=Boolean(this.editor?.edit&&workspace.specification);
     const requirementIds=workspace.specification?.requirements.map(r=>r.id)??[];
@@ -501,7 +501,16 @@ export class ProjectWorkspaceService {
     const firstEdit=async()=>{
       const request={prompt:editRequestPrompt(prompt,workspace.specification!),files:workspace.files,context};
       try{return applyEditPatch(workspace.files,await callEditor(request),requirementIds);}
-      catch(error){const reason=mismatch(error);if(!reason)throw error;attempt++;return applyEditPatch(workspace.files,await callEditor({...request,prompt:request.prompt+correction(reason)}),requirementIds);}
+      catch(error){
+        // The editor named project files it was not sent: send those first, once.
+        const missing=error instanceof ApiError&&error.code==='EDIT_NEEDS_CONTEXT'?missingContextPaths(workspace.files,error.message,context):[];
+        if(missing.length){
+          attempt++;
+          context={status:context.status,...selectEditContext(workspace.files,[...missing,...context.paths].join(' '))};
+          return applyEditPatch(workspace.files,await callEditor({...request,context}),requirementIds);
+        }
+        const reason=mismatch(error);if(!reason)throw error;attempt++;return applyEditPatch(workspace.files,await callEditor({...request,prompt:request.prompt+correction(reason)}),requirementIds);
+      }
     };
     let candidate = ai?await firstEdit():applyScopedEdit(workspace.files, prompt);
     guard(candidate);

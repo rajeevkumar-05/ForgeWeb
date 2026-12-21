@@ -3,16 +3,19 @@ import {buildCodeMap} from '../project-code-map.ts';
 import {graphifySources,type GraphifySnapshot} from '../project-graphify.ts';
 
 /** Total source characters sent with one AI edit or edit repair. */
-export const EDIT_CONTEXT_CHARACTERS=80_000;
+export const EDIT_CONTEXT_CHARACTERS=120_000;
 const MAX_FILES=12;
 const PREVIEW='frontend/preview.html';
 const NAMED_PATH=/(?:frontend|backend|shared)\/[\w/.-]+\.(?:tsx?|jsx?|py|css|html|json)/g;
-const VISUAL=/color|style|design|layout|font|background|responsive|mobile/i;
+const VISUAL=/colou?r|style|design|layout|font|background|responsive|mobile|\b(?:fits?|overflow\w*|cut off|too (?:wide|narrow|big|small)|wider|narrower|width|align\w*|spacing|desktop)\b/i;
+// Parts of the page frame, which every staged build keeps in one component.
+const FRAME=/\b(?:side ?bar|nav(?:igation|bar)?|top ?bar|header|footer|menu)\b/i;
+const SHELL='frontend/src/components/Shell.tsx',ROUTES='backend/app/api/routes.py';
 // Prompt words that say nothing about where a change belongs.
 const STOP_WORDS=new Set('the and for with from into onto that this these those then than when where which while will would should could can must also each every all any some its our your their them they are was were has have had not but via per add make please let new change update modify set turn use put allow want need'.split(' '));
 // In a visual request these describe the change, not its location; the stylesheet is added by rule.
 const VISUAL_TERMS=new Set('color colour background font style styling layout design responsive mobile dark light theme spacing padding margin border size bold red blue green yellow orange purple pink black white gray grey cream teal'.split(' '));
-const BACKEND_WORDS=/\b(?:backend|server|fastapi|python)\b/i,FRONTEND_WORDS=/\b(?:frontend|react)\b/i;
+const BACKEND_WORDS=/\b(?:backend|server|fastapi|python)\b/i,FRONTEND_WORDS=/\b(?:frontend|react|ui|page|screen|button|side ?bar|nav(?:bar|igation)?|header|footer|menu|modal|dialog|drawer|dashboard|css|styles?|browser)\b/i;
 // Language keywords: `export default` must not make every module match "CSV export".
 const KEYWORDS=new Set('export import default const let var function return from class def interface type async await extends implements new this self true false null none undefined void'.split(' '));
 
@@ -27,13 +30,21 @@ function words(text:string,source=true):string[]{
   return result;
 }
 const isFrontend=(path:string)=>path.startsWith('frontend/')&&path!==PREVIEW;
+const isBackend=(path:string)=>path.startsWith('backend/');
+
+/** Project files an editor's reply names that it was not sent whole. */
+export function missingContextPaths(files:GeneratedFile[],message:string,sent:{snippets:Array<{path:string;content:string}>}):string[]{
+  const whole=new Set(sent.snippets.filter(snippet=>files.find(file=>file.path===snippet.path)?.content===snippet.content).map(snippet=>snippet.path));
+  const known=new Set(graphifySources(files).map(file=>file.path));
+  return [...new Set(message.match(NAMED_PATH)??[])].filter(path=>known.has(path)&&!whole.has(path));
+}
 
 /**
  * Files ranked by prompt words (rarer words weigh more; words in the file's path weigh
  * extra), then the top file's code-map neighbours. The stylesheet leads visual requests.
  * `required` are the files sent even when they must be shortened.
  */
-function staticSelection(sources:GeneratedFile[],prompt:string):{ordered:GeneratedFile[];required:GeneratedFile[]}{
+function selectForSentence(sources:GeneratedFile[],prompt:string):{ordered:GeneratedFile[];required:GeneratedFile[]}{
   const visual=VISUAL.test(prompt);
   const terms=[...new Set(words(prompt,false).filter(word=>!STOP_WORDS.has(word)&&!(visual&&VISUAL_TERMS.has(word))))];
   // A prompt that names only one layer leaves out the other (shared contracts stay in).
@@ -55,10 +66,30 @@ function staticSelection(sources:GeneratedFile[],prompt:string):{ordered:Generat
   // With no matching word, the React entry and the files it imports are the best guess.
   const primary=seeds[0]??styles[0]??sources.find(file=>allowed(file)&&/^frontend\/src\/App\.[jt]sx$/.test(file.path));
   if(!primary)return {ordered:[],required:[]};
+  // A request that names both layers needs both: the route module, where they meet, when
+  // the best match is on the frontend side, otherwise the best frontend match.
+  const other=backend&&frontend?(!isBackend(primary.path)?sources.find(file=>file.path===ROUTES):undefined)??seeds.find(file=>isBackend(file.path)!==isBackend(primary.path))??ranked.find(item=>isBackend(item.file.path)!==isBackend(primary.path))?.file:undefined;
+  const frame=excluded!=='frontend/'&&FRAME.test(prompt)?sources.filter(file=>file.path===SHELL):[];
+  const first=[...new Set([...styles,...frame,primary,...(other?[other]:[])])];
   const links=buildCodeMap({projectId:'',versionId:'',versionNumber:0,files:sources}).links.filter(link=>link.kind==='inferred');
   const byPath=new Map(sources.map(file=>[file.path,file]));
-  const neighbours=[...links.filter(link=>link.source===`file:${primary.path}`).map(link=>link.target),...links.filter(link=>link.target===`file:${primary.path}`).map(link=>link.source)].map(id=>byPath.get(id.slice(5))).filter((file):file is GeneratedFile=>Boolean(file)&&allowed(file!));
-  return {ordered:[...new Set([...styles,primary,...neighbours,...seeds])],required:[...new Set([...styles.slice(0,1),primary])]};
+  const around=[primary,...(other?[other]:[])].map(file=>`file:${file.path}`);
+  const neighbours=around.flatMap(id=>[...links.filter(link=>link.source===id).map(link=>link.target),...links.filter(link=>link.target===id).map(link=>link.source)]).map(id=>byPath.get(id.slice(5))).filter((file):file is GeneratedFile=>Boolean(file)&&allowed(file!));
+  return {ordered:[...new Set([...first,...neighbours,...seeds])],required:first};
+}
+
+/**
+ * A prompt can ask for several things ("Fix the search. Make the button fit."). Each
+ * sentence gets its own selection and the results are interleaved, so one request
+ * cannot crowd out the files another one needs.
+ */
+function staticSelection(sources:GeneratedFile[],prompt:string):{ordered:GeneratedFile[];required:GeneratedFile[]}{
+  const sentences=prompt.split(/(?<=[.!?])\s+|\n+|;\s+/).map(sentence=>sentence.trim()).filter(sentence=>words(sentence,false).some(word=>!STOP_WORDS.has(word))).slice(0,5);
+  if(sentences.length<2)return selectForSentence(sources,prompt);
+  const selections=sentences.map(sentence=>selectForSentence(sources,sentence)).filter(selection=>selection.ordered.length);
+  const required=[...new Set(selections.flatMap(selection=>selection.required))],ordered=new Set(required);
+  for(let index=0;index<Math.max(0,...selections.map(selection=>selection.ordered.length));index++)for(const selection of selections)if(selection.ordered[index])ordered.add(selection.ordered[index]);
+  return {ordered:[...ordered],required};
 }
 
 /** The existing Graphify selection: symbols matching prompt words and their linked symbols. */

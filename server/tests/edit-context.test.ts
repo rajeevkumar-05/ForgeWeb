@@ -37,7 +37,7 @@ test('without Graphify, the best-matching file, its code-map neighbours and the 
   assert.ok(!context.paths.includes('.env'));
   for(const snippet of context.snippets)assert.equal(snippet.content,files.find(item=>item.path===snippet.path)!.content,`${snippet.path} is sent whole`);
   assert.equal(context.characters,context.snippets.reduce((sum,snippet)=>sum+snippet.content.length,0));
-  assert.equal(EDIT_CONTEXT_CHARACTERS,80_000);
+  assert.equal(EDIT_CONTEXT_CHARACTERS,120_000);
 });
 
 test('the export keyword does not count as a match; with no match the React entry and its imports are sent',()=>{
@@ -114,4 +114,35 @@ test('an edit may not add undefined classes, but gaps the project already had ar
   assert.match(addedUndefinedClassIssues(before,[before[0],view('button old-gap export-button')],[page]).join(),/Page\.tsx: .*does not define: export-button\./);
   assert.deepEqual(addedUndefinedClassIssues(before,[{path:styles,content:'.button{color:red}.export-button{color:blue}'},view('button old-gap export-button')],[page]),[]);
   assert.match(addedUndefinedClassIssues(before,[{path:styles,content:'.other{color:red}'},view('button old-gap')],[page]).join(),/define: button\./,'removing a rule still in use is a new gap');
+});
+
+test('a request with two parts that names both layers gets the files for each part, as in the failed live edit',()=>{
+  const files=[...project(),file('frontend/src/pages/Page3_Search.tsx','export function Search(){return <label>Search task text<input/></label>;}')];
+  const {paths}=selectEditContext(files,'Fix the task search: the page sends "q" but the backend reads "query". Also make the sidebar\'s New Task button fit inside the sidebar on desktop.');
+  for(const expected of ['frontend/src/pages/Page3_Search.tsx','backend/app/api/routes.py','frontend/src/components/Shell.tsx','frontend/src/styles.css','frontend/preview.html'])assert.ok(paths.includes(expected),`${expected} in ${paths.join()}`);
+});
+
+test('files the editor names as missing are sent once, then the edit is applied',async()=>{
+  const {missingContextPaths}=await import('../generation/edit-context.ts');
+  const files=project(),sent={snippets:[{path:'frontend/src/App.tsx',content:files[0].content},{path:'frontend/src/styles.css',content:'shortened'}]};
+  assert.deepEqual(missingContextPaths(files,"Need 'frontend/src/styles.css', frontend/src/App.tsx, frontend/src/None.tsx and .env",sent),['frontend/src/styles.css'],'unknown and already sent files are not asked for again');
+  const dir=await mkdtemp(join(tmpdir(),'edit-missing-'));const store=new JsonStore(dir);await store.initialize();
+  try{
+    const workflow=new BuildWorkflow(store,0,undefined,undefined,true);const build=await workflow.create('Build a client portal for project tracking.');
+    const wait=async(status:string)=>{for(let i=0;i<2000;i++){const view=workflow.get(build.id);if(view.status===status)return;if(view.status==='failed')throw new Error(view.error?.message);await new Promise(r=>setTimeout(r,5));}throw new Error('Timeout');};
+    await wait('awaiting_confirmation');await workflow.confirm(build.id);await wait('completed');
+    const sentPaths:string[][]=[];let always=false;
+    const editor={edit:async(_spec:unknown,request:{files:Array<{path:string;content:string}>;context:{paths:string[]}})=>{
+      sentPaths.push(request.context.paths);
+      if(always||sentPaths.length===1)return {status:'needs_context',message:"The source for 'frontend/src/main.tsx' was not provided.",edits:[]};
+      const preview=request.files.find(item=>item.path==='frontend/preview.html')!.content;return {status:'edited',message:'',edits:[{path:'frontend/preview.html',before:preview,after:`${preview}<!-- done -->`}]};
+    }} as unknown as ApplicationGenerationProvider;
+    const service=new ProjectWorkspaceService(store,editor);service.setCompiler(async()=>({id:'compile',name:'Compile',status:'passed',evidence:'fixture'}));
+    const prompt='Change frontend/src/App.tsx wording';
+    const saved=await service.edit(build.projectId,prompt);
+    assert.equal(saved.workspace.currentVersion!.versionNumber,2);assert.equal(sentPaths.length,2);
+    assert.ok(!sentPaths[0].includes('frontend/src/main.tsx'));assert.equal(sentPaths[1][0],'frontend/src/main.tsx');assert.ok(sentPaths[1].includes('frontend/src/App.tsx'),'the first files are kept');
+    always=true;sentPaths.length=0;
+    await assert.rejects(service.edit(build.projectId,prompt),{code:'EDIT_NEEDS_CONTEXT'});assert.equal(sentPaths.length,2,'it does not keep asking');
+  }finally{store.close();await rm(dir,{recursive:true,force:true});}
 });
