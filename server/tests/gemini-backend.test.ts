@@ -144,3 +144,15 @@ test('live frontend rejection replay preserves 413 and 402 instead of reporting 
   });
   assert.deepEqual(hosts,['api.groq.com','openrouter.ai','generativelanguage.googleapis.com']);
 });
+
+test('a backend file that uses a module or repository method that does not exist is corrected on its own',async(t)=>{
+  const service='backend/app/services/application_service.py',prompts:Record<string,string[]>={};
+  t.mock.method(globalThis,'fetch',async(_url:string,init:RequestInit)=>{
+    const prompt=JSON.parse(init.body as string).contents[0].parts[0].text,path=prompt.match(/Return exactly ONE file: ([^ ]+)\./)[1];(prompts[path]??=[]).push(prompt);
+    // routes.py and main.py come later, so a reference to them is not a mistake.
+    return response(path,path===service&&prompts[path].length===1?'from app.helpers.dates import today\nfrom app.repositories.application_repository import repository\nrepository.search()\n':path===service?'import app.api.routes\nfrom app.repositories.application_repository import repository\nrepository.list()\n':'x=1\n');
+  });
+  assert.equal((await new GeminiGenerationProvider('test').generateBackendManifest(spec)).files.length,5);
+  assert.equal(prompts[service].length,2);assert.match(prompts[service][1],/Rejection: [^\n]*missing local module app\.helpers\.dates[^\n]*unsupported repository method search/);
+  assert.equal(Object.values(prompts).flat().length,6);
+});

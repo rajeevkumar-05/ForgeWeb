@@ -24,7 +24,7 @@ import { buildGeneratedFrontend, hasGeneratedFrontendMarker } from "./generated-
 import { applyCrudPlan, parseBasicSite, parseCrudPrompt } from './crud/plan.ts';
 import { crudFiles, verifyCrudFiles } from './crud/application.ts';
 import { detectProductKind, inferDomainEntities, inferProductName } from "./product-intent.ts";
-import { AGENT_POLICY, createTasks, enforceImplementationTask } from "./policy.ts";
+import { AGENT_POLICY, createTasks, enforceImplementationTask, implementationFileBudget } from "./policy.ts";
 import { ProjectWorkspaceService } from "./project-workspace.ts";
 import {createFrontendSupportFiles} from './providers/generation-provider.ts';
 import {graphifyHash,type GraphifyStatus} from './project-graphify.ts';
@@ -926,8 +926,11 @@ export class BuildWorkflow {
         if (!this.legacyTemplates) throw new ApiError(422, 'LEGACY_PROPOSAL', 'This is a legacy template proposal. Start a new CRUD project with the fields to store.');
         files = generateDeterministicFiles(specification);
       }
-      const implementationTask = tasks.find((task) => task.role === "implementation");
-      if (!implementationTask) throw new ApiError(500, "TASK_PLAN_INVALID", "Implementation task is missing.");
+      const plannedTask = tasks.find((task) => task.role === "implementation");
+      if (!plannedTask) throw new ApiError(500, "TASK_PLAN_INVALID", "Implementation task is missing.");
+      // Builds planned before the file budget followed the page count stored a budget that
+      // is too small for five or more approved pages; resuming them must be able to finish.
+      const implementationTask = { ...plannedTask, changeBudget: { ...plannedTask.changeBudget, maxFiles: Math.max(plannedTask.changeBudget.maxFiles, implementationFileBudget(specification)) } };
       enforceImplementationTask(implementationTask, files);
       await this.store.mutate((database) => {
         database.files[buildId] = files;
@@ -968,7 +971,7 @@ export class BuildWorkflow {
         const failed = checks.find((check) => check.status === 'failed')!;
         await this.store.mutate((database) => { database.builds[buildId].validationChecks = checks; });
         await this.stage(buildId, "validating", `${failed.name} failed. Targeted repair ${attempt}/${maxRepairs}: sending only the failing evidence and affected files.`);
-        const repaired = await this.repairOnce(buildId, specification, files, failed, attempt, maxRepairs, tasks.find((task) => task.role === "implementation")!, unfixed);
+        const repaired = await this.repairOnce(buildId, specification, files, failed, attempt, maxRepairs, implementationTask, unfixed);
         // No file changed, so another attempt would send the same evidence and source
         // again. It is not paid for; the build fails as resumable instead.
         if (!repaired) break;

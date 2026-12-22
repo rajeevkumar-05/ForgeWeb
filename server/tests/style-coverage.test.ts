@@ -7,7 +7,7 @@ import {sourceClassNames,stylesheetClassNames,undefinedClassIssues} from '../gen
 import {generateFrontendPages} from '../generation/page-generation.ts';
 import {GenerationEvidence} from '../providers/generation-evidence.ts';
 import type {MasterSpecification} from '../domain.ts';
-import {applicationSchemaFixture} from './fixtures/application-schema.ts';
+import {apiModuleFixture,applicationSchemaFixture,packageManifestFixture} from './fixtures/application-schema.ts';
 
 const STYLES='frontend/src/styles.css',SHELL='frontend/src/components/Shell.tsx';
 // Shape of the TaskPulse Flow stylesheet: classes, a URL and comments that must not count.
@@ -56,7 +56,7 @@ test('undefined classes are reported per file; Tailwind or imported CSS is not j
 
 const spec={projectId:'project_style',productName:'TaskPulse Fixture',prompt:'Build a task app',requirements:[{id:'REQ-001',title:'Tasks',description:'Manage tasks',priority:'P0'}],roles:[],entities:[],
   architecture:{frontend:{pages:['Dashboard'],components:[],visualDirection:'clean'},backend:{modules:[]},data:{rules:[]},security:[]}} as unknown as MasterSpecification;
-const body=(path:string,shell:string)=>path==='shared/application-schema.json'?JSON.stringify(applicationSchemaFixture):path===STYLES?css:path===SHELL?shell:path==='frontend/preview.html'?'<!doctype html><html><body><header>TaskPulse Fixture</header><main><button data-action="open">Open</button></main><script>document.body.dataset.ready="1"</script></body></html>':path==='package.json'?'{}':path.endsWith('.tsx')?'export default function View(){return <main className="app-layout">Tasks</main>}':path.endsWith('.ts')?'export const value=1;':'fixture';
+const body=(path:string,shell:string)=>path==='shared/application-schema.json'?JSON.stringify(applicationSchemaFixture):path===STYLES?css:path===SHELL?shell:path==='frontend/preview.html'?'<!doctype html><html><body><header>TaskPulse Fixture</header><main><button data-action="open">Open</button></main><script>document.body.dataset.ready="1"</script></body></html>':path==='package.json'?packageManifestFixture:path.endsWith('/lib/api.ts')?apiModuleFixture:path.endsWith('.tsx')?'export default function View(){return <main className="app-layout">Tasks</main>}':path.endsWith('.ts')?'export const value=1;':'fixture';
 const respond=(path:string,shell:string)=>({files:[{path,content:body(path,shell),requirementIds:['REQ-001']}]});
 
 test('a generated file with undefined classes is retried once with the class list and the exact names',async()=>{

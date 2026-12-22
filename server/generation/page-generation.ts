@@ -7,6 +7,10 @@ import {fileDependencyContext} from './file-context.ts';
 import {generateSchemaStage} from './schema-stage.ts';
 import {frontendSourceIssues} from './frontend-quality.ts';
 import {definedStylesheetClasses,undefinedClassIssues} from './style-coverage.ts';
+import {frontendToolchainIssues} from './frontend-toolchain.ts';
+import {schemaClientIssues} from './schema-client-check.ts';
+import {frontendStyleSupport} from './style-support.ts';
+import {hasLightCreamSurface,requestsLightCream,reusesLegacyWorkspace} from './design-diversity.ts';
 type File={path:string;content:string;requirementIds:string[]};
 /** Corrections of one file before the build stops as resumable. */
 const MAX_FILE_REPAIRS=2;
@@ -32,10 +36,13 @@ function valid(file:File,path:string,requirements:Set<string>):boolean{
  if(!file||file.path!==path||typeof file.content!=='string'||!file.content.trim()||file.content.length>180000||!Array.isArray(file.requirementIds)||!file.requirementIds.length||!file.requirementIds.every(id=>requirements.has(id)))return false;
  try{if(/\.tsx?$/.test(path))parse(file.content,{sourceType:'module',plugins:['typescript','jsx']});if(path==='package.json')JSON.parse(file.content);}catch{return false;}return true;
 }
-/** Why a single-file response cannot be accepted, or undefined when it can. */
-/** The same preview rules the final application assembly enforces, as specific reasons. */
-export function previewIssues(html:string,productName:string):string[]{
+export function showsProductName(html:string,productName:string):boolean{
  const text=html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi,'').replace(/<[^>]+>/g,' ').replace(/\s+/g,'').toLowerCase();
+ return text.includes(productName.replace(/\s+/g,'').toLowerCase());
+}
+export function hasDefaultExport(source:string):boolean{return /export\s+default\s|export\s*\{[^}]*\bas\s+default\b/.test(source);}
+/** The same preview rules the final application assembly enforces, as specific reasons. */
+export function previewIssues(html:string,productName:string,prompt=''):string[]{
  return [
   !/^\s*<!doctype html>/i.test(html)&&'missing <!doctype html>',
   !/<(?:header|nav)[\s>]/i.test(html)&&'missing a <header> or <nav>',
@@ -46,17 +53,36 @@ export function previewIssues(html:string,productName:string):string[]{
   /href\s*=\s*["']#["']/i.test(html)&&'contains dead href="#" links',
   /<script\b[^>]*\bsrc\s*=/i.test(html)&&'loads an external script',
   /<link\b[^>]*\brel\s*=\s*["']?stylesheet/i.test(html)&&'loads an external stylesheet',
-  !text.includes(productName.replace(/\s+/g,'').toLowerCase())&&`does not show the approved product name "${productName}"`,
+  !showsProductName(html,productName)&&`does not show the approved product name "${productName}"`,
+  reusesLegacyWorkspace(html)&&'copies the wording of an old ForgeWeb dashboard ("Keep every … moving.", "Live workspace · Preview data"); write copy for this product',
+  requestsLightCream(prompt)&&!hasLightCreamSurface(html)&&'does not use the light cream page background the customer asked for',
  ].filter((issue):issue is string=>Boolean(issue));
 }
-function rejectionReason(response:{files:File[]},path:string,requirements:Set<string>,accepted:File[],productName:string):string|undefined{
+/** What package.json needs for the final application check, which cannot correct it any more. */
+function packageIssues(file:File):string[]{
+ const manifest=JSON.parse(file.content) as {scripts?:Record<string,string>;dependencies?:Record<string,string>;devDependencies?:Record<string,string>};
+ return [
+  ...frontendToolchainIssues([file]),
+  ...['dev','build','test'].filter(script=>!manifest.scripts?.[script]).map(script=>`package.json is missing the ${script} script`),
+  ...(manifest.dependencies?.react||manifest.devDependencies?.react?[]:['package.json does not include React']),
+ ];
+}
+/** The styles.css rule of the final assembly: Tailwind directives need a supported Tailwind 3 in package.json. */
+function styleIssues(files:File[]):string[]{
+ try{frontendStyleSupport(files,[]);return [];}catch(error){return [`${error instanceof Error?error.message:'Unsupported stylesheet.'} Write plain CSS without @tailwind or @apply.`];}
+}
+function rejectionReason(response:{files:File[]},path:string,requirements:Set<string>,accepted:File[],spec:MasterSpecification):string|undefined{
  if(!Array.isArray(response.files)||response.files.length!==1||response.files[0]?.path!==path)return `expected exactly one file at ${path}`;
  const file=response.files[0];
  if(!valid(file,path,requirements))return 'incomplete, unparseable or missing valid requirement IDs';
- if(path==='frontend/preview.html'){const issues=previewIssues(file.content,productName);return issues.length?`preview ${issues.join('; ')}`:undefined;}
+ if(path==='frontend/preview.html'){const issues=previewIssues(file.content,spec.productName,spec.prompt);return issues.length?`preview ${issues.join('; ')}`:undefined;}
+ // A rule that is only checked after the last file cannot be corrected: resuming reuses
+ // the accepted files and fails again. Every rule about one file is therefore checked here.
+ if(path==='package.json'||path.endsWith('styles.css')){const issues=path==='package.json'?packageIssues(file):styleIssues([...accepted,file]);return issues.length?issues.join('; '):undefined;}
  if(!/\.tsx?$/.test(path))return undefined;
- // File-local quality issues only; whole-application checks run after every file exists.
  const issues=[...frontendSourceIssues([...accepted,file]).filter(issue=>issue.startsWith(`${path}:`)),...undefinedClassIssues([...accepted,file],path)];
+ if(path.endsWith('/App.tsx')&&!hasDefaultExport(file.content))issues.push('App.tsx must have a default export of the application component');
+ if(path.endsWith('/lib/api.ts'))issues.push(...schemaClientIssues([...accepted,file]).filter(issue=>!issue.includes('.ts')));
  return issues.length?issues.join('; '):undefined;
 }
 export async function generateFrontendPages(spec:MasterSpecification,request:Request,evidence:GenerationEvidence,progress?:(text:string)=>Promise<void>,checkpoint?:(files:File[])=>Promise<void>):Promise<{files:File[]}>{
@@ -70,7 +96,7 @@ export async function generateFrontendPages(spec:MasterSpecification,request:Req
   // Requests contain signatures only; metadata bookkeeping never invalidates it.
   const key='frontend-pages-v1:'+digest(JSON.stringify({project:spec.projectId,policy:FORGEWEB_MASTER_GENERATION_PROMPT,brief,paths,path,dependencies:files.map(f=>[f.path,digest(f.content)])}));
   const cached=await evidence.cachedFile(key);
-  if(cached&&!rejectionReason({files:[cached]},path,requirements,files,spec.productName)){files.push(cached);await checkpoint?.([...files]);await progress?.(`Reusing checked frontend ${position+1}/${paths.length}: ${path}.`);continue;}
+  if(cached&&!rejectionReason({files:[cached]},path,requirements,files,spec)){files.push(cached);await checkpoint?.([...files]);await progress?.(`Reusing checked frontend ${position+1}/${paths.length}: ${path}.`);continue;}
   const index=pages.indexOf(path),budget=path.endsWith('preview.html')?8000:6000;
   await evidence.record({event:'frontend_context_size',path,sourceCharacters:files.reduce((sum,file)=>sum+file.content.length,0),sentDependencyCharacters:dependencies.reduce((sum,file)=>sum+file.content.length,0)});
   const requestBrief=path.endsWith('styles.css')?[
@@ -93,7 +119,7 @@ export async function generateFrontendPages(spec:MasterSpecification,request:Req
   // Bounded retries of THIS file only, with the exact rejection reason and the rejected
   // source. Accepted files are never re-requested; the last rejection stops with a resumable error.
   for(let repair=0;;repair++){
-   const rejection=rejectionReason(response,path,requirements,files,spec.productName);
+   const rejection=rejectionReason(response,path,requirements,files,spec);
    if(!rejection)break;
    const rejected=response.files?.[0]?.path===path&&typeof response.files[0].content==='string'?response.files[0].content:undefined;
    await evidence.record({event:'frontend_file_rejected',path,attempt:repair+1,reason:rejection,source:rejected}).catch(()=>undefined);

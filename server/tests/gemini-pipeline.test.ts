@@ -12,7 +12,7 @@ import { GenerationEvidence } from "../providers/generation-evidence.ts";
 import { emptyUsage, estimateCostUsd, priceFor, withUsage } from "../providers/usage.ts";
 import { DEFAULT_GEMINI_MODEL } from "../providers/model-registry.ts";
 import { generateFrontendPages } from "../generation/page-generation.ts";
-import { applicationSchemaFixture } from "./fixtures/application-schema.ts";
+import {apiModuleFixture,applicationSchemaFixture,packageManifestFixture} from "./fixtures/application-schema.ts";
 import type { MasterSpecification } from "../domain.ts";
 
 // Every test here is offline: fetch is mocked or never reached. No paid request is made.
@@ -169,7 +169,8 @@ test("staged Gemini files start at the cap the truncation retry used, never repe
     const spec = await fullSpecification();
     const content = (path: string) => path === "shared/application-schema.json" ? JSON.stringify(applicationSchemaFixture)
       : path === "frontend/preview.html" ? '<!doctype html><html><body><header>Cafe Fixture</header><main><button data-action="open">Open</button></main><script>document.body.dataset.ready="1"</script></body></html>'
-      : path === "package.json" ? '{"devDependencies":{"vite":"8.2.4"}}'
+      : path === "package.json" ? packageManifestFixture
+      : path.endsWith("/lib/api.ts") ? apiModuleFixture
       : path === "frontend/src/lib/api.ts" ? 'import { contractRoute1 } from "./contracts";\nexport const listItems = () => contractRoute1({}, undefined);\n'
       : path.endsWith(".tsx") ? "export default function View(){return <main>Test</main>}" : path.endsWith(".ts") ? "export const value=1;" : "fixture";
     const sent: Array<{ path: string; cap: number }> = [];
@@ -211,7 +212,7 @@ test("a rejected staged frontend file is retried on its own with its source, twi
   const dir = await mkdtemp(join(tmpdir(), "page-retry-"));
   try {
     const spec = await fullSpecification();
-    const good = (path: string) => ({ path, content: path === "shared/application-schema.json" ? JSON.stringify(applicationSchemaFixture) : path === "frontend/preview.html" ? '<!doctype html><html><body><header>Cafe Fixture</header><main><button data-action="open">Open</button></main><script>document.body.dataset.ready="1"</script></body></html>' : path === "package.json" ? "{}" : path.endsWith(".tsx") ? "export default function View(){return <main>Test</main>}" : path.endsWith(".ts") ? "export const value=1;" : "fixture", requirementIds: ["REQ-001"] });
+    const good = (path: string) => ({ path, content: path === "shared/application-schema.json" ? JSON.stringify(applicationSchemaFixture) : path === "frontend/preview.html" ? '<!doctype html><html><body><header>Cafe Fixture</header><main><button data-action="open">Open</button></main><script>document.body.dataset.ready="1"</script></body></html>' : path === "package.json" ? packageManifestFixture : path.endsWith("/lib/api.ts") ? apiModuleFixture : path.endsWith(".tsx") ? "export default function View(){return <main>Test</main>}" : path.endsWith(".ts") ? "export const value=1;" : "fixture", requirementIds: ["REQ-001"] });
     const requested: string[] = [];
     let broken = 1;
     const result = await generateFrontendPages(spec, async (prompt, path) => {

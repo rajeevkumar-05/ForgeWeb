@@ -51,7 +51,7 @@ export function createTasks(buildId: string, specification: MasterSpecification)
       objective: "Generate the smallest secure application skeleton satisfying the approved requirements.",
       allowedPaths: ["README.md", "REQUIREMENTS.md", "ARCHITECTURE.md", "INTERACTIONS.md", "shared/", "package.json", "index.html", "tsconfig.json", "postcss.config.cjs", "tailwind.config.cjs", "frontend/", "backend/", "tests/"],
       simplestSufficientApproach: "Generate a prompt-specific React frontend, typed backend boundaries, access control, architecture, and acceptance tests without speculative services.",
-      changeBudget: { maxFiles: Math.min(40,Math.max(32,25+specification.architecture.frontend.pages.length)), maxAddedLines: 12_000, maxDeletedLines: 0 },
+      changeBudget: { maxFiles: implementationFileBudget(specification), maxAddedLines: 12_000, maxDeletedLines: 0 },
       acceptanceCriteria: ["All files map to requirements.", "No generated path escapes the project.", "No unapproved dependency is introduced."],
       validationPlan: ["Verify paths and digests.", "Check requirement traceability."],
     },
@@ -78,6 +78,17 @@ export function createTasks(buildId: string, specification: MasterSpecification)
       validationPlan: ["Validate file safety, required artifacts, policy provenance, and graph integrity."],
     },
   ];
+}
+
+/**
+ * Every generated application has 28 fixed files (schema and bindings, app shell, backend,
+ * support files and documents) and one file per approved page; a Tailwind stylesheet adds
+ * two configuration files. At most 12 pages can be approved.
+ */
+const FIXED_FILES = 28, STYLE_CONFIGURATION_FILES = 2, MAX_PAGES = 12;
+export const MAX_GENERATED_FILES = FIXED_FILES + STYLE_CONFIGURATION_FILES + MAX_PAGES;
+export function implementationFileBudget(specification: MasterSpecification): number {
+  return Math.min(MAX_GENERATED_FILES, Math.max(32, FIXED_FILES + STYLE_CONFIGURATION_FILES + specification.architecture.frontend.pages.length));
 }
 
 export function enforceImplementationTask(task: AgentTask, files: GeneratedFile[]): void {

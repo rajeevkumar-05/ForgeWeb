@@ -6,6 +6,8 @@ import { join } from "node:path";
 import type { GeneratedFile } from "../domain.ts";
 import type { ApplicationGenerationProvider } from "../providers/generation-provider.ts";
 import { GeminiGenerationProvider, createGenerationProviderFromEnv } from "../providers/generation-provider.ts";
+import type { MasterSpecification } from "../domain.ts";
+import { MAX_GENERATED_FILES, implementationFileBudget } from "../policy.ts";
 import { layoutStructure, repeatedLayout } from "../generation/design-diversity.ts";
 import { frontendImplementationPrompt, planningPrompt } from "../generation/master-prompt.ts";
 import { BuildWorkflow, generateDeterministicFiles } from "../workflow.ts";
@@ -184,4 +186,9 @@ test("Gemini-only generation composes frontend and Python backend before full-st
     assert.equal(requests, 7, "Source, preview and five plain-source backend files use Gemini before any fallback");
     assert.ok(combinedFiles.some((file) => file.path === "backend/app/main.py"));
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("the file budget fits every approved page count, with a Tailwind stylesheet", () => {
+  const budget = (pages: number) => implementationFileBudget({ architecture: { frontend: { pages: Array.from({ length: pages }, (_, index) => `Page ${index}`) } } } as unknown as MasterSpecification);
+  for (let pages = 1; pages <= 12; pages++) assert.ok(budget(pages) >= 28 + 2 + pages && budget(pages) <= MAX_GENERATED_FILES, `${pages} pages`);
 });

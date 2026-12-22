@@ -7,6 +7,7 @@ import type {
   ProjectWorkspace,
   ValidationCheck,
 } from "./domain.ts";
+import { reusesLegacyWorkspace } from "./generation/design-diversity.ts";
 import { buildGeneratedFrontend, expectedFrontendTemplate, expectedLocalFrontendTemplate, hasGeneratedFrontendMarker, normalizeMasterSpecification } from "./generated-frontend.ts";
 import { ApiError, assertPrompt, digest, id, now, safePath, slugify } from "./lib.ts";
 import { JsonStore } from "./store.ts";
@@ -252,7 +253,7 @@ function hasExpectedFrontend(files: GeneratedFile[], specification?: MasterSpeci
   const templates = [expectedFrontendTemplate(specification), expectedLocalFrontendTemplate(specification)];
   const preview = files.find((file) => file.path === "frontend/preview.html")?.content ?? "";
   const app = files.find((file) => file.path === "frontend/src/App.tsx")?.content ?? "";
-  const reusesLegacyDashboard = /Keep every[\s\S]{0,100}moving\.|Live workspace\s*·\s*Preview data|84\.6%/i.test(preview);
+  const reusesLegacyDashboard = reusesLegacyWorkspace(preview);
   const requiresCream = /light\s*-?\s*cream|lightcream|cream(?:y)?\s+(?:background|palette|aesthetic)|ivory|warm beige/i.test(specification.prompt);
   const hasCream = /#f3ecdc|#fffaf0|cream|ivory|beige/i.test(preview) && !/color-scheme\s*:\s*dark/i.test(preview);
   const restaurantIntegrationReady = specification.productKind !== "restaurant" || (
