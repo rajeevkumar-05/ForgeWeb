@@ -1,3 +1,4 @@
+import { stitchTheme } from './stitch-theme.ts';
 import type { MasterSpecification } from "../domain.ts";
 import { RUFLO_DISCIPLINE_PROMPT } from "./ruflo-discipline.ts";
 import {GENERATED_VITE_VERSION,GENERATED_REACT_PLUGIN_VERSION} from './frontend-toolchain.ts';
@@ -88,7 +89,8 @@ export function planningPrompt(prompt: string, fallback: MasterSpecification): s
 // Keep the actual design in the specification; send only task-relevant visual
 // evidence to the model, not tens of thousands of Tailwind/asset characters.
 export function compactStitchReference(html: string): string {
-  const clean = html.replace(/<(script|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, '').replace(/<!--[\s\S]*?-->/g, '');
+  const theme = stitchTheme(html);
+  const clean = html.replace(/<template id="stitch-theme">[\s\S]*?<\/template>/g, '').replace(/<(script|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, '').replace(/<!--[\s\S]*?-->/g, '');
   const colors = [...new Set(clean.match(/#[0-9a-f]{3,8}\b/gi) ?? [])].slice(0, 16);
   const css = [...clean.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(match => match[1]).join('\n');
   const layout = css.split('}').filter(rule => /background|font|grid|flex|gap|padding|border-radius/i.test(rule)).map(rule => rule + '}').join('\n').slice(0, 1200);
@@ -98,7 +100,18 @@ export function compactStitchReference(html: string): string {
     const classes = tag.match(/class=["']([^"']*)["']/i)?.[1]?.slice(0, 100);
     return tag.startsWith('</') ? `</${name}>` : `<${name}${classes ? ` class="${classes}"` : ''}>`;
   }).replace(/\s+/g, ' ').slice(0, 2400);
-  return JSON.stringify({colors,layout,outline}).slice(0, 4200);
+  const reference = (kept: string) => JSON.stringify({...(theme ? {theme} : {}),colors,layout,outline: kept});
+  let kept = outline;
+  while (kept && reference(kept).length > 4200) kept = kept.slice(0, -Math.max(1, Math.ceil((reference(kept).length - 4200) / 2)));
+  return reference(kept).slice(0, 4200);
+}
+
+/** The look only, for the stylesheet request: tags and class names of the outline, without the page's text. */
+export function stitchStyleReference(compact: string): string {
+  try {
+    const { outline, ...look } = JSON.parse(compact) as { outline?: string };
+    return JSON.stringify({ ...look, outline: String(outline ?? '').replace(/(^|>)[^<>]*(?=<|$)/g, '$1').replace(/<\/[\w-]+>|<[\w-]+>/g, '').slice(0, 2000) });
+  } catch { return ''; }
 }
 
 export function frontendImplementationPrompt(specification: MasterSpecification, includePreview = true, staged = false): string {

@@ -94,6 +94,11 @@ Prices from Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
 
+- 2026-12-22, Google Stitch checked with a real key. ForgeWeb's own designer made a SpendWise design in 126 seconds (39,950 characters), and the connections panel connected and read it.
+  - Two faults kept the design out of the finished app. Stitch writes its palette, fonts and corners only in its Tailwind configuration script, and scripts were removed first, so the reference had no colours. The staged stylesheet request, which sets every colour, never received the design at all.
+  - `stitch-theme.ts` reads those values as text without running the script; ZIP imports keep them too. The stylesheet request now carries the look without the page's text. Requests without a design are unchanged, so saved files stay usable. Tests: `stitch-theme.test.ts`.
+  - Not done: a complete paid build from a Stitch design. Named fonts are not downloaded by the app, so a similar built-in font may show.
+
 - 2026-12-22, one real paid build (22 calls, $0.298, no failed calls). VerveTask Studio, `build_faa76c24360d47e0915b`. Plan 23 s; all files 88 s after approval; then validation failed. Resumed from its saved files with no new calls: 12/12 checks. No second build from scratch was run, so a first-time pass with the real service is still unproven.
   - Cause: the generated contract accepts dates as text only, and the generated service passed Python `datetime` values. The contract now turns date, datetime, Enum and UUID values into text; request checks are as strict as before.
   - The repair could not work: only the first 1,500 characters of the traceback were kept, all library calls. `failure-evidence.ts` keeps the application's own lines and the error. Backend files are sent when no file is named, and files the editor asks for are sent with its next attempt.

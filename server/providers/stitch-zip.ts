@@ -2,6 +2,7 @@ import { fromBuffer, type Entry, type ZipFile } from "yauzl";
 import { posix } from "node:path";
 import { ApiError, digest, now } from "../lib.ts";
 import type { StitchDesign } from "./stitch-design.ts";
+import { savedStitchTheme } from "../generation/stitch-theme.ts";
 
 export const MAX_STITCH_ZIP = 8 * 1024 * 1024;
 const invalid = (message: string) => new ApiError(400, "INVALID_STITCH_ZIP", message);
@@ -57,6 +58,7 @@ export async function importStitchZip(buffer: Buffer): Promise<StitchDesign> {
   const prepared = pages.map((page) => {
     let html = files.get(page)!.toString('utf8');
     if (!/<html[\s>]/i.test(html) || !/<body[\s>]/i.test(html)) throw invalid("The ZIP contains an incomplete HTML page.");
+    const theme = savedStitchTheme(html);
     html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
     const inlineImage = (base: string, reference: string) => {
       const path = resolveAsset(base, reference);
@@ -77,7 +79,7 @@ export async function importStitchZip(buffer: Buffer): Promise<StitchDesign> {
       const content = css.toString('utf8').replace(/url\(\s*["']?([^\s"')]+)["']?\s*\)/gi, (_match, reference) => `url("${inlineImage(path, reference)}")`);
       return `<style>/* ZIP stylesheet: ${path.replace(/[<>]/g, '')} */\n${content}</style>`;
     });
-    return `<!-- Stitch ZIP page: ${page.replace(/[<>]/g, '')} -->\n${html}`;
+    return `<!-- Stitch ZIP page: ${page.replace(/[<>]/g, '')} -->\n${theme}${html}`;
   }).join('\n');
   if (Buffer.byteLength(prepared) > 400_000) throw invalid("Combined HTML/styles exceed the supported design size. Export fewer screens.");
   const hash = digest(buffer.toString('base64')).slice(-24);
