@@ -207,7 +207,7 @@ test("gemini-3.8-flash cost estimates follow the published price change and unkn
   assert.equal(estimateCostUsd("gemini-unpriced", 10, 10), null);
 });
 
-test("a rejected staged frontend file is retried once on its own and accepted files are never re-requested", async () => {
+test("a rejected staged frontend file is retried on its own with its source, twice at most, and accepted files are never re-requested", async () => {
   const dir = await mkdtemp(join(tmpdir(), "page-retry-"));
   try {
     const spec = await fullSpecification();
@@ -217,7 +217,8 @@ test("a rejected staged frontend file is retried once on its own and accepted fi
     const result = await generateFrontendPages(spec, async (prompt, path) => {
       requested.push(path);
       if (path.endsWith("Shell.tsx") && broken > 0) { broken--; return { files: [{ ...good(path), content: "export default function Shell(){return <main>" }] }; }
-      if (path.endsWith("Shell.tsx")) assert.match(prompt, /THE PREVIOUS frontend\/src\/components\/Shell\.tsx WAS REJECTED/);
+      if (path.endsWith("Shell.tsx")) assert.match(prompt, /THE PREVIOUS frontend\/src\/components\/Shell\.tsx WAS REJECTED[\s\S]*Previous source: "export default function Shell/);
+      if (path.endsWith("preview.html")) assert.match(prompt, /PREVIEW CHECKS: [^\n]*data-action/);
       return { files: [good(path)] };
     }, new GenerationEvidence(dir));
     assert.equal(requested.filter((path) => path.endsWith("Shell.tsx")).length, 2, "one bounded retry of the rejected file");
@@ -229,7 +230,7 @@ test("a rejected staged frontend file is retried once on its own and accepted fi
       again.push(path);
       return { files: [path.endsWith("App.tsx") ? { ...good(path), content: "export default function App(){return <main>" } : good(path)] };
     }, new GenerationEvidence(dir)), { code: "MODEL_FRONTEND_FILE_INVALID" });
-    assert.equal(again.filter((path) => path.endsWith("App.tsx")).length, 2, "a second rejection stops instead of looping");
+    assert.equal(again.filter((path) => path.endsWith("App.tsx")).length, 3, "a third rejection stops instead of looping");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

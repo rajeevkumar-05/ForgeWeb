@@ -75,13 +75,13 @@ test('a generated file with undefined classes is retried once with the class lis
   }finally{await rm(dir,{recursive:true,force:true});}
 });
 
-test('a second response with undefined classes stops the build as resumable, before later files are paid for',async()=>{
+test('a third response with undefined classes stops the build as resumable, before later files are paid for',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'style-coverage-stop-'));
   try{
     const seen:string[]=[];
     await assert.rejects(generateFrontendPages(spec,async(_prompt,path)=>{seen.push(path);return respond(path,'export function Shell(){return <header className="app-header">x</header>}');},new GenerationEvidence(dir)),
-      (error:{code?:string;message?:string})=>error.code==='MODEL_FRONTEND_FILE_INVALID'&&/Shell\.tsx was rejected twice .*app-header/.test(error.message??'')&&/retry resumes here/.test(error.message??''));
-    assert.deepEqual(seen.filter(path=>path===SHELL).length,2);
+      (error:{code?:string;message?:string})=>error.code==='MODEL_FRONTEND_FILE_INVALID'&&/Shell\.tsx was rejected 3 times .*app-header/.test(error.message??'')&&/retry resumes here/.test(error.message??''));
+    assert.deepEqual(seen.filter(path=>path===SHELL).length,3);
     assert.ok(!seen.some(path=>path.includes('/pages/')),'no page is requested after Shell.tsx fails');
   }finally{await rm(dir,{recursive:true,force:true});}
 });

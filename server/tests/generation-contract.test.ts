@@ -41,7 +41,7 @@ test('obvious dead create and filter controls from the live sample fail before b
 
 test('JSX checks scope handlers to actual ancestors rather than unrelated controls',()=>{
   const check=(content:string)=>frontendInteractionIssues([{path:'frontend/src/App.tsx',content}]);
-  assert.equal(check('<><form onSubmit={save}><button>Save</button><button type="button">Dead</button></form><button>Outside</button></>').length,1);
+  assert.equal(check('<><form onSubmit={save}><button>Save</button><button type="button">Dead</button></form><button>Outside</button></>').length,2,'each dead button is named with its line');
   assert.equal(check('<><div onClick={act}><button data-action="save">Save</button></div><button data-action="dead">Dead</button></>').length,1);
   assert.equal(check('<><select onChange={change}/><select/></>').length,1);
   assert.equal(check('<button onClick={()=>{}}>Empty</button>').length,1);
@@ -57,4 +57,14 @@ test('DTO extraction retains comma, nested, nullable and fields beyond former si
   assert.equal(Object.keys(types.DTO16).length,35);
   assert.equal(types.DTO16.nullable.type,'string | null');
   assert.equal(types.DTO16.nullable.optional,true);
+});
+
+test('buttons that work without onClick are accepted, and a dead one is located exactly',()=>{
+  const check=(content:string)=>frontendInteractionIssues([{path:'a.tsx',content:'const A=(props)=>'+content}]);
+  // A drawer footer: the save button is outside the form and names it.
+  assert.deepEqual(check('<aside><form id="edit-form" onSubmit={save}><input/></form><footer><button type="submit" form="edit-form">Save</button></footer></aside>'),[]);
+  assert.deepEqual(check('<><footer><button type="submit" form={formId}>Save</button></footer><form id={formId} onSubmit={save}/></>'),[],'the form may come later and use a variable id');
+  for(const works of ['<button {...props}>x</button>','<button onMouseDown={go}>x</button>','<form action={save}><button>Save</button></form>','<form onSubmit={save} onReset={clear}><button type="reset">Clear</button></form>','<form onSubmit={save}><select ref={input}/><button>Save</button></form>'])assert.deepEqual(check(works),[],works);
+  for(const dead of ['<><form id="a" onSubmit={save}/><button type="submit" form="b">x</button></>','<><form id="a"/><button type="submit" form="a">x</button></>','<form onSubmit={save}><button type="submit" form="missing">x</button></form>','<><form id="a" onSubmit={save}/><button type="button" form="a">x</button></>','<form onSubmit={save}><button type="reset">Clear</button></form>','<form action="/save"><button>Save</button></form>'])assert.equal(check(dead).length,1,dead);
+  assert.deepEqual(check('<div>\n  <button className="btn">Archive</button>\n</div>'),['a.tsx: button has no click or form action (line 2: <button className="btn">)']);
 });

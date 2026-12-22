@@ -46,8 +46,8 @@ for(const recover of [true,false]){
     });
     const provider=new GeminiGenerationProvider('test');
     if(recover)assert.equal((await provider.generateBackendManifest(spec)).files.length,5);
-    else await assert.rejects(provider.generateBackendManifest(spec),/after one repair/);
-    assert.equal(calls,recover?6:2);
+    else await assert.rejects(provider.generateBackendManifest(spec),/after 2 repairs/);
+    assert.equal(calls,recover?6:3);
   });
 }
 

@@ -8,6 +8,8 @@ import {generateSchemaStage} from './schema-stage.ts';
 import {frontendSourceIssues} from './frontend-quality.ts';
 import {definedStylesheetClasses,undefinedClassIssues} from './style-coverage.ts';
 type File={path:string;content:string;requirementIds:string[]};
+/** Corrections of one file before the build stops as resumable. */
+const MAX_FILE_REPAIRS=2;
 type Request=(prompt:string,path:string,budget:number)=>Promise<{files:File[]}>;
 // Source paths ("src/pages/DashboardPage.tsx", "TaskList.tsx") and route paths ("/tasks/:id")
 // that planners attach to page names. "Tasks/Projects" and "../Home" are not matched.
@@ -83,18 +85,21 @@ export async function generateFrontendPages(spec:MasterSpecification,request:Req
    ...(stylesheetClasses?[`STYLESHEET: frontend/src/styles.css is already generated and frozen. It defines only these classes: ${JSON.stringify(stylesheetClasses)}. Every className must use only these names; a file that uses any other class is rejected because nothing styles it. For one-off layout, use an inline style attribute.`]:[]),
    'The canonical schema and deterministic frontend/src/lib/contracts.ts below are frozen. Import their types/constants into api.ts and pages; never regenerate duplicate DTOs or independent enum values. All API requests MUST call generated contractRouteN helpers (index N matches CONTRACT_ROUTES), with params object, typed body or undefined, optional query object, optional AbortSignal. No fetch/XMLHttpRequest/axios/WebSocket outside contracts.ts. api.ts may wrap helpers for domain naming, errors and formatting and re-export imported types. Do not edit generated contracts. Independent workflows will execute after generation.',
    path.endsWith('/lib/api.ts')?'Freeze categorical choices in this shared API module as explicit literal unions/enums and exported constants when the UI restricts choices. Do not use an unconstrained string alias for a restricted enum. Request/response fields, units and error shapes are the immutable handoff to Python.':'UI categorical choices must come from the shared API module or real server metadata; never invent a different local enum. Preserve existing dependency exports and types.',
+   ...(path.endsWith('preview.html')?[`PREVIEW CHECKS: the file is rejected unless it starts with <!doctype html>, has a <header> or <nav>, a <main> and a closing </html>, shows the product name "${spec.productName}", keeps its script and styles inline, has no href="#", and puts a data-action attribute on every button, link and input that does something.`]:[]),
+   ...(path.endsWith('.tsx')?['CONTROL CHECKS: every <button> needs an onClick, or type="submit" inside a <form onSubmit> (or form="form-id" naming that form when the button is outside it). Every <select> needs onChange. Every input, select and textarea needs a <label htmlFor> or an aria-label.']:[]),
    'Use public stable images, never credential-bearing or signed URLs. Preserve the exact dependency exports below. Omitted function bodies already exist; do not recreate them. Preview is a separate concise self-contained HTML document with real scripted navigation and interactions; actual full-stack behavior is provided by React and FastAPI.',JSON.stringify(dependencies)].join('\n\n');
   await progress?.(`Generating frontend ${position+1}/${paths.length}: ${path}.`);
   let response=await request(prompt,path,budget);
-  // One bounded retry of THIS file only, with the exact rejection reason. Accepted
-  // files are never re-requested; a second rejection stops with a resumable error.
-  const rejection=rejectionReason(response,path,requirements,files,spec.productName);
-  if(rejection){
-   await evidence.record({event:'frontend_file_rejected',path,reason:rejection}).catch(()=>undefined);
+  // Bounded retries of THIS file only, with the exact rejection reason and the rejected
+  // source. Accepted files are never re-requested; the last rejection stops with a resumable error.
+  for(let repair=0;;repair++){
+   const rejection=rejectionReason(response,path,requirements,files,spec.productName);
+   if(!rejection)break;
+   const rejected=response.files?.[0]?.path===path&&typeof response.files[0].content==='string'?response.files[0].content:undefined;
+   await evidence.record({event:'frontend_file_rejected',path,attempt:repair+1,reason:rejection,source:rejected}).catch(()=>undefined);
+   if(repair===MAX_FILE_REPAIRS)throw new ApiError(422,'MODEL_FRONTEND_FILE_INVALID',`${path} was rejected ${repair+1} times (${rejection.slice(0,300)}). Earlier checkpoints are retained; retry resumes here.`);
    await progress?.(`Repairing ${path} only (${rejection.slice(0,160)}). Earlier files are kept.`);
-   response=await request(`${prompt}\n\nTHE PREVIOUS ${path} WAS REJECTED: ${rejection}. Return the complete corrected ${path} only, with every listed requirement ID it implements.`,path,budget);
-   const second=rejectionReason(response,path,requirements,files,spec.productName);
-   if(second)throw new ApiError(422,'MODEL_FRONTEND_FILE_INVALID',`${path} was rejected twice (${second.slice(0,300)}). Earlier checkpoints are retained; retry resumes here.`);
+   response=await request(`${prompt}\n\nTHE PREVIOUS ${path} WAS REJECTED: ${rejection}. Return the complete corrected ${path} only, with every listed requirement ID it implements.${rejected&&rejected.length<=60_000?` Keep everything else in it. Previous source: ${JSON.stringify(rejected)}`:''}`,path,budget);
   }
   const file=response.files[0];await evidence.cacheFile(key,file);
   const saved=await evidence.cachedFile(key);

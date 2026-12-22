@@ -186,6 +186,8 @@ const groqPacers = new Map<string, RequestPacer>();
 const GEMINI_MAX_OUTPUT_TOKENS = 16_000;
 const geminiStagedFileCap = (budget: number): number => Math.min(budget * 2, GEMINI_MAX_OUTPUT_TOKENS);
 
+/** Corrections of one backend file before the build stops as resumable. */
+const MAX_BACKEND_FILE_REPAIRS = 2;
 export class GeminiGenerationProvider implements ApplicationGenerationProvider {
   async edit(specification:MasterSpecification,request:EditRequest):Promise<EditPatch>{
     const patch=await this.request<EditPatch>(editPrompt(specification,request),editSchema,4800,'edit');
@@ -239,11 +241,11 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
   async generateBackendManifest(specification: MasterSpecification, onProgress?: (detail: string) => Promise<void>, checkpoint?: (files: ProviderManifest['files']) => Promise<void>): Promise<ProviderManifest> {
     const paths = ['backend/app/models/domain.py', 'backend/app/schemas/contracts.py', 'backend/app/services/application_service.py', 'backend/app/api/routes.py', 'backend/app/main.py'];
     // Canonical models already exist in generated_contracts.py; a backend file that
-    // redeclares one is rejected and retried once, like a syntax error.
+    // redeclares one is rejected and retried, like a syntax error.
     const canonicalModels = Object.keys(specification.implementationContext?.applicationSchema?.models ?? {});
     const files: ProviderManifest['files'] = [];
     // The other ways a file breaks the canonical contract (rebound model names, wrong
-    // route paths, status codes, response or body models) get the same single retry.
+    // route paths, status codes, response or body models) get the same bounded retries.
     const contractIssues = (file: ProviderManifest['files'][number]) => backendContractIssues(file.path, [...files, file], specification.implementationContext?.applicationSchema, specification.implementationContext?.queryParameters);
     for (const path of paths) {
       // Staged builds send only the signatures of already accepted files (bodies are
@@ -255,6 +257,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
         backendImplementationPrompt(specification, true),
         `FILE-BY-FILE OVERRIDE: Return exactly ONE file: ${path}. Use raw Python text in content, NEVER Base64. Other files are generated separately. Produce a complete concise implementation without truncating validation or required behavior.`,
         `Approved backend paths: ${paths.join(', ')}. Do not import unrequested modules.`,
+        ...(canonicalModels.length ? [`These models already exist in app.schemas.generated_contracts: ${canonicalModels.join(', ')}. Never write a class with one of these names in ${path}; import the ones it needs from there. The file is rejected otherwise.${path.endsWith('/contracts.py') ? ' This file only re-exports them and adds models that are not in that list, so it is usually short.' : ''}`] : []),
         context,
       ].join('\n\n');
       const cacheKey = `gemini-plain-python-v2-low-thinking:${this.modelFor('backend')}:${digest(this.apiKey)}:${prompt}`;
@@ -269,7 +272,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       // Fixed per-file cap and no automatic retry of a truncated file: a resumed build
       // re-requests only this file, so no accepted source is paid for twice.
       let manifest = await this.requestOnce<ProviderManifest>(prompt, singleFileSchema(path), 4_096, 'backend');
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt <= MAX_BACKEND_FILE_REPAIRS; attempt++) {
         const file = manifest.files?.[0];
         if (!Array.isArray(manifest.files) || manifest.files.length !== 1 || file?.path !== path || typeof file.content !== 'string' || !file.content.trim() || !Array.isArray(file.requirementIds) || !file.requirementIds.every((item) => typeof item === 'string')) {
           await this.evidence?.record({event:'backend_file_shape_rejected',provider:this.id,model:this.model,path,receivedManifest:manifest}).catch(()=>console.warn('Local rejected manifest could not be saved.'));
@@ -290,7 +293,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
           break;
         }
         await this.evidence?.record({event:'python_syntax_rejected',provider:this.id,model:this.model,path,attempt:attempt+1,evidence:check.evidence,rejectedFile:file}).catch(()=>console.warn('Local generation evidence could not be saved.'));
-        if (attempt === 1) throw new ApiError(502,'GEMINI_PYTHON_REPAIR_EXHAUSTED',`${path} failed validation after one repair. ${check.evidence}`);
+        if (attempt === MAX_BACKEND_FILE_REPAIRS) throw new ApiError(502,'GEMINI_PYTHON_REPAIR_EXHAUSTED',`${path} failed validation after ${attempt} repairs. ${check.evidence}`);
         await onProgress?.(`Repairing Gemini Python syntax in ${path}.`);
         manifest = await this.requestOnce<ProviderManifest>(`${prompt}\n\nCorrect only this rejected file. Rejection: ${check.evidence}. Previous source: ${JSON.stringify(file)}`,singleFileSchema(path),4_096,'repair');
       }

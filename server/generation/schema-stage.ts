@@ -59,6 +59,7 @@ function inlinePathValues(step:Record<string,unknown>):boolean{
  if(!wanted.length||new Set(wanted).size!==Object.keys(given).length||!wanted.every(name=>Object.hasOwn(given,name)&&usable(given[name])))return false;
  step.path=step.path.replace(placeholder,(_match,name:string)=>String(given[name]));delete step[names[0]];return true;
 }
+const MAX_SCHEMA_REPAIRS=2;
 export async function generateSchemaStage(spec:MasterSpecification,request:(prompt:string,path:string,budget:number)=>Promise<{files:File[]}>,evidence:GenerationEvidence):Promise<File[]>{
  const path='shared/application-schema.json',requirements=spec.requirements.map(value=>value.id);
  const approvedRoutes=spec.architecture.backend.routes?.filter(route=>!/^GET\s+\/health\s*$/i.test(route));
@@ -78,14 +79,14 @@ export async function generateSchemaStage(spec:MasterSpecification,request:(prom
    return {...candidate,content:normalizeWorkflowSteps(candidate.content)};
   };
   file=accept(await request(prompt,path,6000));
-  // One bounded retry with the validator's exact reason; a second rejection stops
+  // Bounded retries with the validator's exact reason; the last rejection stops
   // before any source file is requested.
-  const issue=contentIssue(file);
-  if(issue){
-   await evidence.record({event:'application_schema_rejected',reason:issue,rejectedFile:file}).catch(()=>undefined);
+  for(let repair=0;;repair++){
+   const issue=contentIssue(file);
+   if(!issue)break;
+   await evidence.record({event:'application_schema_rejected',attempt:repair+1,reason:issue,rejectedFile:file}).catch(()=>undefined);
+   if(repair===MAX_SCHEMA_REPAIRS)throw new ApiError(422,'APPLICATION_SCHEMA_INVALID',`${issue} (after ${repair} corrected attempts). No implementation was requested.`);
    file=accept(await request(`${prompt}\n\nTHE PREVIOUS SCHEMA WAS REJECTED: ${issue} Write each step's path as the finished path with the captured variable inside it, for example "/api/items/{{id}}" for the route /api/items/{id}; never add a separate key for path values. A literal ID is allowed only in a step that expects an error status. Return the complete corrected schema.`,path,6000));
-   const second=contentIssue(file);
-   if(second){await evidence.record({event:'application_schema_rejected',reason:second,rejectedFile:file}).catch(()=>undefined);throw new ApiError(422,'APPLICATION_SCHEMA_INVALID',`${second} (after one corrected attempt). No implementation was requested.`);}
   }
   await evidence.cacheFile(key,file);if(!await evidence.cachedFile(key))throw new ApiError(503,'FRONTEND_CHECKPOINT_FAILED','The canonical schema could not be safely saved. No code generation was started.');
  }

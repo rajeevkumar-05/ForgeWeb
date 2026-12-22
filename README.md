@@ -186,7 +186,7 @@ FORGEWEB_MAX_INPUT_TOKENS_PER_BUILD=600000
   1. Gemini writes `shared/application-schema.json`.
   2. ForgeWeb derives the TypeScript and Pydantic bindings from it.
   3. Each frontend file and each of the five backend files is a separate request. Each request carries only its dependency signatures, not whole files.
-  4. Every accepted file is saved as a checkpoint. A rejected frontend file is retried once on its own, with the rejection reason.
+  4. Every accepted file is saved as a checkpoint. A rejected file is corrected on its own, at most twice, with the rejection reason and its previous source.
   5. A failed build resumes from the last checkpoint without re-buying accepted files.
 - Budgets are enforced per build. Before each request the input estimate is checked against `FORGEWEB_MAX_INPUT_TOKENS_PER_BUILD`, and the request's `maxOutputTokens` (which includes thinking tokens) is clamped to the output budget that remains. Usage, thinking tokens and an estimated cost appear in the build telemetry.
 - `node --experimental-strip-types scripts/verify-gemini.ts --metadata-only` checks the key and model with free metadata calls. Without `--metadata-only` it also sends one "Return only the word OK." request.

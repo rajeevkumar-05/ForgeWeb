@@ -21,6 +21,24 @@ function handler(element:Node,name:string):boolean {
   return !(body.type==='BlockStatement' && Array.isArray(body.body) && body.body.length===0);
 }
 
+/** A comparable value for an id or form attribute, for literals and simple expressions. */
+function reference(attr:Node|undefined,source:string):string {
+  const value=literal(attr);
+  if(typeof value==='string')return value.trim();
+  const expression=node(node(attr?.value).expression);
+  return typeof expression.start==='number'&&typeof expression.end==='number'?'expression:'+source.slice(expression.start,expression.end).replace(/\s/g,''):'';
+}
+/** A form that does something when submitted: React onSubmit, or an action function. */
+function submits(form:Node):boolean {
+  const action=node(node(attribute(form,'action')?.value).expression);
+  return handler(form,'onSubmit')||['Identifier','MemberExpression','ArrowFunctionExpression'].includes(action.type??'')&&handler(form,'action');
+}
+/** Where and what the control is, so a retry can fix that one instead of guessing. */
+function location(opening:Node,source:string):string {
+  const line=node(node(opening.loc).start).line;
+  return ` (line ${line}: ${source.slice(opening.start as number,opening.end as number).replace(/\s+/g,' ').slice(0,140)})`;
+}
+
 // Static evidence only: browser/API tests must still establish working behavior.
 export function frontendInteractionIssues(files:Array<{path:string;content:string}>):string[]{
   if(files.some(file=>!file||typeof file.path!=='string'||typeof file.content!=='string'))return ['Frontend source contains an invalid file record'];
@@ -29,6 +47,16 @@ export function frontendInteractionIssues(files:Array<{path:string;content:strin
     let ast:unknown;
     try { ast=parse(file.content,{sourceType:'module',plugins:['typescript','jsx']}); }
     catch(error) { issues.push(`${file.path}: frontend JSX could not be parsed. ${syntaxErrorDetail(error,file.content)}`); continue; }
+    // <button form="edit-form"> submits that form from anywhere in the page, for example a drawer footer.
+    const forms=new Map<string,Node>();
+    const collect=(value:unknown):void=>{
+      if(Array.isArray(value)){value.forEach(collect);return;}
+      if(!value||typeof value!=='object')return;
+      const current=node(value);
+      if(current.type==='JSXOpeningElement'&&node(current.name).name==='form'){const key=reference(attribute(current,'id'),file.content);if(key)forms.set(key,current);}
+      for(const [key,child] of Object.entries(current))if(!['loc','start','end','comments','tokens'].includes(key))collect(child);
+    };
+    collect(ast);
     function visit(value:unknown,ancestors:Node[]):void {
       if(Array.isArray(value)){for(const child of value)visit(child,ancestors);return;}
       if(!value||typeof value!=='object')return;
@@ -38,16 +66,21 @@ export function frontendInteractionIssues(files:Array<{path:string;content:strin
         const opening=node(current.openingElement);
         const name=node(opening.name).name;
         const form=[...ancestors].reverse().find(parent=>node(parent.name).name==='form');
-        const submitted=Boolean(form&&handler(form,'onSubmit'));
+        const owner=attribute(opening,'form')?forms.get(reference(attribute(opening,'form'),file.content)):form;
+        const submitted=Boolean(owner&&submits(owner));
+        // With {...props} the handler may come from the caller, so nothing can be said here.
+        const spread=(opening.attributes as Node[]??[]).some(attr=>attr.type==='JSXSpreadAttribute');
         const delegated=attribute(opening,'data-action')&&ancestors.some(parent=>handler(parent,'onClick'));
         const disabled=literal(attribute(opening,'disabled'))===true;
         if(name==='a'&&['#',''].includes(String(literal(attribute(opening,'href'))))&&!handler(opening,'onClick')&&!delegated)issues.push(`${file.path}: anchor has a placeholder destination and no click action`);
-        if(!disabled&&name==='button'){
+        if(!disabled&&!spread&&name==='button'){
           const type=literal(attribute(opening,'type'));
           const submit=submitted&&(type===undefined||type==='submit');
-          if(!submit&&!delegated&&!handler(opening,'onClick')&&!handler(opening,'onPointerDown')&&!attribute(opening,'formAction'))issues.push(`${file.path}: button has no click or form action`);
+          const reset=type==='reset'&&Boolean(owner&&handler(owner,'onReset'));
+          const pressed=['onClick','onPointerDown','onPointerUp','onMouseDown','onMouseUp'].some(event=>handler(opening,event));
+          if(!submit&&!reset&&!delegated&&!pressed&&!attribute(opening,'formAction')&&!attribute(opening,'popoverTarget'))issues.push(`${file.path}: button has no click or form action${location(opening,file.content)}`);
         }
-        if(!disabled&&name==='select'&&!handler(opening,'onChange')&&!handler(opening,'onInput')&&!(submitted&&attribute(opening,'name'))&&!ancestors.some(parent=>handler(parent,'onChange')))issues.push(`${file.path}: select has no change handler`);
+        if(!disabled&&!spread&&name==='select'&&!handler(opening,'onChange')&&!handler(opening,'onInput')&&!(submitted&&(attribute(opening,'name')||attribute(opening,'ref')))&&!ancestors.some(parent=>handler(parent,'onChange')))issues.push(`${file.path}: select has no change handler${location(opening,file.content)}`);
         next=[...ancestors,opening];
       }
       for(const [key,child] of Object.entries(current))if(!['loc','start','end','comments','tokens'].includes(key))visit(child,next);
