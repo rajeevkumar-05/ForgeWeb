@@ -81,11 +81,11 @@ export function createTasks(buildId: string, specification: MasterSpecification)
 }
 
 /**
- * Every generated application has 28 fixed files (schema and bindings, app shell, backend,
+ * Every generated application has 29 fixed files (schema and bindings, app shell, backend,
  * support files and documents) and one file per approved page; a Tailwind stylesheet adds
  * two configuration files. At most 12 pages can be approved.
  */
-const FIXED_FILES = 28, STYLE_CONFIGURATION_FILES = 2, MAX_PAGES = 12;
+const FIXED_FILES = 29, STYLE_CONFIGURATION_FILES = 2, MAX_PAGES = 12;
 export const MAX_GENERATED_FILES = FIXED_FILES + STYLE_CONFIGURATION_FILES + MAX_PAGES;
 export function implementationFileBudget(specification: MasterSpecification): number {
   return Math.min(MAX_GENERATED_FILES, Math.max(32, FIXED_FILES + STYLE_CONFIGURATION_FILES + specification.architecture.frontend.pages.length));

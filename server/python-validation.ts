@@ -146,7 +146,7 @@ if payload['links'] and not errors:
      if target.startswith('app.') and target not in modules and not any(key.startswith(target+'.') for key in modules):
       errors.append(item['path']+':'+str(node.lineno)+': missing local module '+target)
    if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and isinstance(node.func.value,ast.Name) and node.func.value.id in repositories:
-    if node.func.attr not in {'list','get','save','delete','connect'}:
+    if node.func.attr not in {'list','get','save','delete','connect','transaction'}:
      errors.append(item['path']+':'+str(node.lineno)+': unsupported repository method '+node.func.attr)
    if isinstance(node,ast.Call) and any(isinstance(arg,ast.Name) and arg.id=='CORSMiddleware' for arg in node.args):
     options={arg.arg:arg.value for arg in node.keywords}

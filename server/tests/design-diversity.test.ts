@@ -190,5 +190,5 @@ test("Gemini-only generation composes frontend and Python backend before full-st
 
 test("the file budget fits every approved page count, with a Tailwind stylesheet", () => {
   const budget = (pages: number) => implementationFileBudget({ architecture: { frontend: { pages: Array.from({ length: pages }, (_, index) => `Page ${index}`) } } } as unknown as MasterSpecification);
-  for (let pages = 1; pages <= 12; pages++) assert.ok(budget(pages) >= 28 + 2 + pages && budget(pages) <= MAX_GENERATED_FILES, `${pages} pages`);
+  for (let pages = 1; pages <= 12; pages++) assert.ok(budget(pages) >= 29 + 2 + pages && budget(pages) <= MAX_GENERATED_FILES, `${pages} pages`);
 });

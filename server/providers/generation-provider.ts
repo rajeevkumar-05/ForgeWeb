@@ -1,7 +1,8 @@
 import type { GeneratedFile, MasterSpecification, ProductKind, Requirement } from "../domain.ts";
 import { persistentRepository } from "../generation/persistent-repository.ts";
 import {SolConnection} from './sol-connection.ts';
-import {generateFrontendPages,hasDefaultExport,showsProductName} from '../generation/page-generation.ts';
+import {frontendFilePaths,generateFrontendPages,hasDefaultExport,showsProductName,type FrontendRun} from '../generation/page-generation.ts';
+import {StopSignal,deferred,runFileGraph} from '../generation/file-graph.ts';
 import {pythonDependencyContext} from '../generation/python-context.ts';
 import { createRequestPacer, type RequestPacer } from "./request-pacer.ts";
 import { validatePythonSyntax, validatePythonModuleLinks } from "../python-validation.ts";
@@ -20,7 +21,7 @@ import { GENERATED_AI_TEMPLATE } from "../generated-frontend.ts";
 import { ApiError, digest, safePath } from "../lib.ts";
 import { geminiApiKey, missingProviderMessage, sanitizeEnvironment, secretValues } from "../config.ts";
 import { actionFor, CircuitBreaker, classifyApiError, classifyHttpFailure, ProviderError, retryAfterMs, type ProviderErrorKind } from "./errors.ts";
-import { assertWithinBudget, configureUsageLimits, outputTokenCap, recordModelCall } from "./usage.ts";
+import { assertWithinBudget, configureUsageLimits, outputTokenCap, recordModelCall, reserveModelCall } from "./usage.ts";
 import { canonicalModelRedefinitions } from "../generation/schema-binding-check.ts";
 import { backendContractIssues } from "../generation/route-contract-check.ts";
 import { DEFAULT_GEMINI_MODEL, geminiModelConfiguration, type GenerationTask, type TaskModels } from "./model-registry.ts";
@@ -191,6 +192,16 @@ const geminiStagedFileCap = (budget: number): number => Math.min(budget * 2, GEM
 
 /** Corrections of one backend file before the build stops as resumable. */
 const MAX_BACKEND_FILE_REPAIRS = 2;
+const BACKEND_PATHS = ['backend/app/models/domain.py', 'backend/app/schemas/contracts.py', 'backend/app/services/application_service.py', 'backend/app/api/routes.py', 'backend/app/main.py'];
+type BackendRun = {
+  parallel?: number;
+  stop?: StopSignal;
+  /** The specification with the query names of api.ts, when the backend starts before that file exists. */
+  complete?: Promise<MasterSpecification>;
+  track?: FrontendRun['track'];
+};
+/** A burst of parallel requests can meet a per-minute limit; a short pause named by Google is waited out. */
+const MAX_RATE_LIMIT_WAITS = 2, MAX_RATE_LIMIT_WAIT_MS = 30_000;
 export class GeminiGenerationProvider implements ApplicationGenerationProvider {
   async edit(specification:MasterSpecification,request:EditRequest):Promise<EditPatch>{
     const patch=await this.request<EditPatch>(editPrompt(specification,request),editSchema,4800,'edit');
@@ -206,9 +217,10 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
   private readonly models: TaskModels;
   private readonly timeoutMs: number;
   private readonly stagedGeneration: boolean;
+  private readonly parallel: number;
   readonly breaker = new CircuitBreaker();
 
-  constructor(apiKey: string, model = DEFAULT_GEMINI_MODEL, evidence?: GenerationEvidence, options: { models?: TaskModels; timeoutMs?: number; staged?: boolean } = {}) {
+  constructor(apiKey: string, model = DEFAULT_GEMINI_MODEL, evidence?: GenerationEvidence, options: { models?: TaskModels; timeoutMs?: number; staged?: boolean; parallel?: number } = {}) {
     if (!apiKey.trim()) throw new Error("Gemini API key is required.");
     this.apiKey = apiKey;
     this.model = model;
@@ -216,6 +228,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     this.models = options.models ?? {};
     this.timeoutMs = options.timeoutMs ?? 180_000;
     this.stagedGeneration = options.staged ?? false;
+    this.parallel = options.parallel ?? 1;
   }
 
   /** One model handles every task unless a per-task override is configured. */
@@ -228,10 +241,36 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
 
   async generate(specification: MasterSpecification, onProgress?: (detail:string)=>Promise<void>, checkpoint?: (files:GeneratedFile[])=>Promise<void>): Promise<GeneratedFile[]> {
     const save = async (files: ProviderManifest['files']) => checkpoint?.(files.map(file=>({...file,digest:digest(file.content)})));
+    if (this.staged && this.parallel > 1) return this.generateTogether(specification, onProgress, save);
     const frontend = await this.generateFrontendManifest(specification, onProgress, save);
     await save(frontend.files);
     const backend = await this.generateBackendManifest(withFrontendContract(specification,frontend.files),onProgress,async files=>save([...frontend.files,...files]));
     return composeProviderApplication(frontend, backend, specification);
+  }
+
+  /**
+   * Writes frontend and backend side by side. The backend starts with the canonical schema and
+   * continues once api.ts has settled the query names; it needs nothing else from the frontend.
+   * One failure stops new requests on both sides, and running ones are still saved.
+   */
+  private async generateTogether(specification: MasterSpecification, onProgress: ((detail: string) => Promise<void>) | undefined, save: (files: ProviderManifest['files']) => Promise<void>): Promise<GeneratedFile[]> {
+    const stop = new StopSignal(), schema = deferred<MasterSpecification>(), api = deferred<MasterSpecification>();
+    const total = frontendFilePaths(specification).length + BACKEND_PATHS.length, ready = new Set<string>(), writing = new Set<string>();
+    const track = async (path: string, state: 'writing' | 'ready') => {
+      if (state === 'ready') { ready.add(path); writing.delete(path); } else writing.add(path);
+      const names = [...writing].map((item) => item.split('/').at(-1)).join(', ');
+      await onProgress?.(`${ready.size} of ${total} files ready.${names ? ` Writing ${writing.size} at the same time: ${names}.` : ''}`);
+    };
+    // The summary above replaces the per-file lines; only corrections are reported on their own.
+    const corrections = async (detail: string) => { if (detail.startsWith('Repairing')) await onProgress?.(detail); };
+    const contractReady: FrontendRun['contractReady'] = (stage, files) => (stage === 'schema' ? schema : api).resolve(withFrontendContract(specification, files));
+    const halt = (error: unknown): never => { stop.halt(error); throw error; };
+    const [frontend, backend] = await Promise.allSettled([
+      this.generateFrontendManifest(specification, corrections, save, { parallel: this.parallel, stop, contractReady, track }).catch(halt),
+      stop.wait(schema.promise).then((early) => this.generateBackendManifest(early, corrections, save, { parallel: this.parallel, stop, complete: api.promise, track })).catch(halt),
+    ]);
+    if (frontend.status === 'rejected' || backend.status === 'rejected') throw stop.error;
+    return composeProviderApplication(frontend.value, backend.value, specification);
   }
 
   /**
@@ -241,15 +280,16 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
    */
   get staged(): boolean { return this.stagedGeneration && Boolean(this.evidence); }
 
-  async generateBackendManifest(specification: MasterSpecification, onProgress?: (detail: string) => Promise<void>, checkpoint?: (files: ProviderManifest['files']) => Promise<void>): Promise<ProviderManifest> {
-    const paths = ['backend/app/models/domain.py', 'backend/app/schemas/contracts.py', 'backend/app/services/application_service.py', 'backend/app/api/routes.py', 'backend/app/main.py'];
+  async generateBackendManifest(specification: MasterSpecification, onProgress?: (detail: string) => Promise<void>, checkpoint?: (files: ProviderManifest['files']) => Promise<void>, run: BackendRun = {}): Promise<ProviderManifest> {
+    const paths = BACKEND_PATHS, parallel = run.parallel ?? 1, stop = run.stop ?? new StopSignal();
+    const [DOMAIN, CONTRACTS, SERVICE, ROUTES, MAIN] = paths;
     // Canonical models already exist in generated_contracts.py; a backend file that
     // redeclares one is rejected and retried, like a syntax error.
     const canonicalModels = Object.keys(specification.implementationContext?.applicationSchema?.models ?? {});
     const files: ProviderManifest['files'] = [];
     // The other ways a file breaks the canonical contract (rebound model names, wrong
     // route paths, status codes, response or body models) get the same bounded retries.
-    const contractIssues = (file: ProviderManifest['files'][number]) => backendContractIssues(file.path, [...files, file], specification.implementationContext?.applicationSchema, specification.implementationContext?.queryParameters);
+    const contractIssues = (file: ProviderManifest['files'][number], input: MasterSpecification) => backendContractIssues(file.path, [...files, file], input.implementationContext?.applicationSchema, input.implementationContext?.queryParameters);
     // The final assembly rejects missing local modules, unknown repository methods and unsafe
     // CORS, when no file can be corrected any more. Files that are still to come count as present.
     const linkIssues = async (file: ProviderManifest['files'][number]) => {
@@ -258,28 +298,55 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       const links = await validatePythonModuleLinks([...known, ...later].map((item) => ({ ...item, digest: digest(item.content) })));
       return links.status === 'passed' ? [] : links.evidence.split('; ').filter((line) => line.startsWith(`${file.path}:`));
     };
-    for (const path of paths) {
+    // main.py only mounts the router, so with a fixed convention it is written beside
+    // routes.py; its check still waits for the finished router.
+    const routesReady = deferred<void>();
+    const buildsOn = (path: string) => parallel > 1 && path === CONTRACTS ? [] : paths.slice(0, path === MAIN && parallel > 1 ? 2 : paths.indexOf(path));
+    // domain.py and contracts.py are written side by side, so neither may rely on names of the other.
+    const sibling = (file: ProviderManifest['files'][number]) => parallel === 1 ? undefined : file.path === DOMAIN && /\bapp\.schemas\.contracts\b/.test(file.content) ? 'app.schemas.contracts' : file.path === CONTRACTS && /\bapp\.models\b/.test(file.content) ? 'app.models.domain' : undefined;
+    const generateFile = async (path: string): Promise<void> => {
+      // Only declared dependencies are sent, so a request never depends on which file finished first.
+      const known = files.filter((file) => buildsOn(path).includes(file.path));
+      // The model and schema files do not depend on api.ts; the others need its query names.
+      const input = [SERVICE, ROUTES, MAIN].includes(path) ? await stop.wait(run.complete ?? Promise.resolve(specification)) : specification;
+      const accept = async (file: ProviderManifest['files'][number], detail: string) => {
+        files.push(file);
+        if (path === ROUTES) routesReady.resolve();
+        await checkpoint?.([...files]);
+        await onProgress?.(`${detail} ${files.length}/${paths.length}: ${path}. Runtime validation remains pending.`);
+        await run.track?.(path, 'ready');
+      };
+      // Independent checks run together: starting Python through WSL costs about a second each.
+      const examine = async (file: ProviderManifest['files'][number]) => {
+        if (path === MAIN && parallel > 1) await stop.wait(routesReady.promise);
+        const [syntax, contract, links] = await Promise.all([validatePythonSyntax([{...file,digest:digest(file.content)}]), contractIssues(file, input), linkIssues(file)]);
+        const duplicates = canonicalModelRedefinitions(file.content, canonicalModels);
+        if (syntax.status !== 'passed') return syntax;
+        if (duplicates.length) return { status: 'failed' as const, evidence: `${path} redefines canonical contract model(s) ${duplicates.join(', ')}. Import them from app.schemas.generated_contracts instead of declaring them; declare only models that are not in the canonical schema.` };
+        if (sibling(file)) return { status: 'failed' as const, evidence: `${path} imports ${sibling(file)}, which is written at the same time and cannot be relied on. Import shared models from app.schemas.generated_contracts and declare the rest in ${path}.` };
+        if (contract.length) return { status: 'failed' as const, evidence: `${path} breaks the canonical API contract in shared/application-schema.json: ${contract.slice(0, 8).join('; ')}` };
+        if (links.length) return { status: 'failed' as const, evidence: `${links.slice(0, 8).join('; ')}. Only the approved backend paths, app.schemas.generated_contracts, app.security.access_control and app.repositories.application_repository exist.` };
+        return syntax;
+      };
       // Staged builds send only the signatures of already accepted files (bodies are
       // complete, not missing), so the context stays small as the backend grows.
-      const context = this.staged && files.length
-        ? `Previously accepted dependency signatures; omitted bodies are complete, not missing. Preserve these signatures/imports: ${JSON.stringify(await pythonDependencyContext(files))}`
-        : `Previously accepted source; preserve its signatures/imports: ${JSON.stringify(files)}`;
+      const context = this.staged && known.length
+        ? `Previously accepted dependency signatures; omitted bodies are complete, not missing. Preserve these signatures/imports: ${JSON.stringify(await pythonDependencyContext(known))}`
+        : `Previously accepted source; preserve its signatures/imports: ${JSON.stringify(known)}`;
       const prompt = [
-        backendImplementationPrompt(specification, true),
+        backendImplementationPrompt(input, true),
         `FILE-BY-FILE OVERRIDE: Return exactly ONE file: ${path}. Use raw Python text in content, NEVER Base64. Other files are generated separately. Produce a complete concise implementation without truncating validation or required behavior.`,
         `Approved backend paths: ${paths.join(', ')}. Do not import unrequested modules.`,
         ...(canonicalModels.length ? [`These models already exist in app.schemas.generated_contracts: ${canonicalModels.join(', ')}. Never write a class with one of these names in ${path}; import the ones it needs from there. The file is rejected otherwise.${path.endsWith('/contracts.py') ? ' This file only re-exports them and adds models that are not in that list, so it is usually short.' : ''}`] : []),
+        ...(parallel > 1 && [DOMAIN, CONTRACTS].includes(path) ? ['SEPARATE FILES: app/models/domain.py and app/schemas/contracts.py are written at the same time and must not import each other. Both may import app.schemas.generated_contracts.'] : []),
+        ...(parallel > 1 && [ROUTES, MAIN].includes(path) ? ['ROUTER CONVENTION: app/api/routes.py defines `router = APIRouter()` without a prefix and writes the complete canonical path, including /api, in every decorator; it does not define /health. app/main.py imports that router, mounts it once with `app.include_router(router)` and no prefix, and defines GET /health itself.'] : []),
         context,
       ].join('\n\n');
       const cacheKey = `gemini-plain-python-v2-low-thinking:${this.modelFor('backend')}:${digest(this.apiKey)}:${prompt}`;
       const cached = await this.evidence?.cachedFile(cacheKey);
-      if (cached?.path === path && !canonicalModelRedefinitions(cached.content, canonicalModels).length && (await validatePythonSyntax([{...cached,digest:digest(cached.content)}])).status === 'passed' && !(await contractIssues(cached)).length && !(await linkIssues(cached)).length) {
-        files.push(cached);
-        await checkpoint?.([...files]);
-        await onProgress?.(`Reusing syntax-checked Gemini backend ${files.length}/${paths.length}: ${path}. Runtime validation remains pending.`);
-        continue;
-      }
+      if (cached?.path === path && (await examine(cached)).status === 'passed') return accept(cached, 'Reusing syntax-checked Gemini backend');
       await onProgress?.(`Gemini backend ${files.length+1}/${paths.length}: generating ${path} as plain source.`);
+      await run.track?.(path, 'writing');
       // Fixed per-file cap and no automatic retry of a truncated file: a resumed build
       // re-requests only this file, so no accepted source is paid for twice.
       let manifest = await this.requestOnce<ProviderManifest>(prompt, singleFileSchema(path), 4_096, 'backend');
@@ -289,38 +356,29 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
           await this.evidence?.record({event:'backend_file_shape_rejected',provider:this.id,model:this.model,path,receivedManifest:manifest}).catch(()=>console.warn('Local rejected manifest could not be saved.'));
           throw new ApiError(502,'GEMINI_BACKEND_FILE_INVALID',`Gemini must return exactly one source file at ${path}. No source was accepted.`);
         }
-        const syntax = await validatePythonSyntax([{...file,digest:digest(file.content)}]);
-        const duplicates = canonicalModelRedefinitions(file.content, canonicalModels);
-        const contract = syntax.status === 'passed' && !duplicates.length ? await contractIssues(file) : [];
-        const links = syntax.status === 'passed' && !duplicates.length && !contract.length ? await linkIssues(file) : [];
-        const check = syntax.status === 'passed' && duplicates.length
-          ? { status: 'failed' as const, evidence: `${path} redefines canonical contract model(s) ${duplicates.join(', ')}. Import them from app.schemas.generated_contracts instead of declaring them; declare only models that are not in the canonical schema.` }
-          : contract.length ? { status: 'failed' as const, evidence: `${path} breaks the canonical API contract in shared/application-schema.json: ${contract.slice(0, 8).join('; ')}` }
-          : links.length ? { status: 'failed' as const, evidence: `${links.slice(0, 8).join('; ')}. Only the approved backend paths, app.schemas.generated_contracts, app.security.access_control and app.repositories.application_repository exist.` }
-          : syntax;
+        const check = await examine(file);
         if (check.status === 'passed') {
-          files.push(file);
           await this.evidence?.cacheFile(cacheKey,file).catch(()=>console.warn('Local generation cache could not be saved.'));
-          await checkpoint?.([...files]);
-          await onProgress?.(`Received syntax-checked Gemini backend ${files.length}/${paths.length}: ${path}. Runtime validation remains pending.`);
-          break;
+          return accept(file, 'Received syntax-checked Gemini backend');
         }
         await this.evidence?.record({event:'python_syntax_rejected',provider:this.id,model:this.model,path,attempt:attempt+1,evidence:check.evidence,rejectedFile:file}).catch(()=>console.warn('Local generation evidence could not be saved.'));
+        if (stop.error !== undefined) throw stop.error;
         if (attempt === MAX_BACKEND_FILE_REPAIRS) throw new ApiError(502,'GEMINI_PYTHON_REPAIR_EXHAUSTED',`${path} failed validation after ${attempt} repairs. ${check.evidence}`);
         await onProgress?.(`Repairing Gemini Python syntax in ${path}.`);
         manifest = await this.requestOnce<ProviderManifest>(`${prompt}\n\nCorrect only this rejected file. Rejection: ${check.evidence}. Previous source: ${JSON.stringify(file)}`,singleFileSchema(path),4_096,'repair');
       }
-    }
-    return {files};
+    };
+    await runFileGraph(paths.map((path) => ({ path, after: buildsOn(path), run: () => generateFile(path) })), parallel, stop);
+    return {files: paths.map((path) => files.find((file) => file.path === path)!)};
   }
 
-  async generateFrontendManifest(specification: MasterSpecification, onProgress?: (detail: string) => Promise<void>, checkpoint?: (files: ProviderManifest['files']) => Promise<void>): Promise<ProviderManifest> {
+  async generateFrontendManifest(specification: MasterSpecification, onProgress?: (detail: string) => Promise<void>, checkpoint?: (files: ProviderManifest['files']) => Promise<void>, run: FrontendRun = { parallel: this.parallel }): Promise<ProviderManifest> {
     if (this.staged) {
       // Same schema-first pipeline as the direct OpenAI path: Gemini first writes the
       // canonical shared/application-schema.json, ForgeWeb derives the TypeScript and
       // Pydantic bindings from it deterministically, then each frontend file is
       // requested on its own with only its dependency signatures as context.
-      const manifest = await generateFrontendPages(specification, (prompt, path, budget) => this.request<ProviderManifest>(prompt, singleFileSchema(path), geminiStagedFileCap(budget), path === 'shared/application-schema.json' ? 'planning' : 'frontend'), this.evidence!, onProgress, checkpoint);
+      const manifest = await generateFrontendPages(specification, (prompt, path, budget) => this.request<ProviderManifest>(prompt, singleFileSchema(path), geminiStagedFileCap(budget), path === 'shared/application-schema.json' ? 'planning' : 'frontend'), this.evidence!, onProgress, checkpoint, run);
       const issues = frontendSourceIssues(manifest.files);
       if (issues.length) throw new ApiError(422, 'MODEL_FRONTEND_INTERACTIONS_INVALID', issues.join('; '));
       return manifest;
@@ -393,14 +451,22 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     this.breaker.check(`Gemini (${model})`);
     // Conservative local estimate (about 3 bytes per token), not a tokenizer: it only
     // decides whether the request could fit the build's input budget before sending.
-    assertWithinBudget('Gemini', Math.ceil(Buffer.byteLength(FORGEWEB_MASTER_GENERATION_PROMPT + prompt + JSON.stringify(schema), 'utf8') / 3));
+    const estimatedInput = Math.ceil(Buffer.byteLength(FORGEWEB_MASTER_GENERATION_PROMPT + prompt + JSON.stringify(schema), 'utf8') / 3);
     // maxOutputTokens includes thinking tokens, so clamping it to the remaining budget
     // means one response can never take the build past its output budget.
-    const cap = outputTokenCap(maxOutputTokens, 'Gemini');
-    const started = Date.now();
+    const { cap, release } = await reserveModelCall(maxOutputTokens, 'Gemini', estimatedInput);
+    let started = Date.now();
     const meter: { inputTokens?: number; outputTokens?: number; thinkingTokens?: number } = {};
     try {
-      const result = await this.send<T>(model, prompt, schema, cap, meter);
+      let result: T;
+      for (let waits = 0;; waits++) {
+        try { started = Date.now(); result = await this.send<T>(model, prompt, schema, cap, meter); break; }
+        catch (error) {
+          const pause = this.parallel > 1 && error instanceof ProviderError && ['rate_limited', 'quota'].includes(error.kind) ? error.retryAfterMs : undefined;
+          if (pause === undefined || pause > MAX_RATE_LIMIT_WAIT_MS || waits === MAX_RATE_LIMIT_WAITS) throw error;
+          await new Promise((resolve) => setTimeout(resolve, pause + 250));
+        }
+      }
       this.breaker.success();
       recordModelCall({ provider: this.id, model, task, status: 'ok', latencyMs: Date.now() - started, ...meter });
       return result;
@@ -410,6 +476,8 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       if (!['invalid_output', 'truncated', 'safety', 'budget'].includes(kind)) this.breaker.failure(kind, providerErrorMessage(error), error instanceof ProviderError ? error.retryAfterMs : undefined);
       recordModelCall({ provider: this.id, model, task, status: 'error', latencyMs: Date.now() - started, errorCode: error instanceof ApiError ? error.code : 'UNKNOWN', ...meter });
       throw error;
+    } finally {
+      release();
     }
   }
 

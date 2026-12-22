@@ -10,7 +10,7 @@ export function fileDependencyContext(files:SourceFile[],target:string):SourceFi
     if(file.path==='shared/application-schema.json'){
       const schema=JSON.parse(file.content);return {path:file.path,content:JSON.stringify({version:schema.version,models:schema.models,routes:schema.routes})};
     }
-    if(file.path.endsWith('/lib/api.ts')||file.path.endsWith('/lib/contracts.ts'))return file;
+    if(/\/lib\/(?:api|contracts|view-contract)\.ts$/.test(file.path))return file;
     if(file.path.endsWith('.css'))return {path:file.path,content:compactStitchReference(`<style>${file.content}</style>`)};
     if(!/\.tsx?$/.test(file.path))return {path:file.path,content:'Generated separately; use the approved paths and build toolchain.'};
     const ast=parse(file.content,{sourceType:'module',plugins:['typescript','jsx']});

@@ -7,7 +7,7 @@ import {sourceClassNames,stylesheetClassNames,undefinedClassIssues} from '../gen
 import {generateFrontendPages} from '../generation/page-generation.ts';
 import {GenerationEvidence} from '../providers/generation-evidence.ts';
 import type {MasterSpecification} from '../domain.ts';
-import {apiModuleFixture,applicationSchemaFixture,packageManifestFixture} from './fixtures/application-schema.ts';
+import {frontendFileFixture} from './fixtures/frontend-files.ts';
 
 const STYLES='frontend/src/styles.css',SHELL='frontend/src/components/Shell.tsx';
 // Shape of the TaskPulse Flow stylesheet: classes, a URL and comments that must not count.
@@ -56,20 +56,20 @@ test('undefined classes are reported per file; Tailwind or imported CSS is not j
 
 const spec={projectId:'project_style',productName:'TaskPulse Fixture',prompt:'Build a task app',requirements:[{id:'REQ-001',title:'Tasks',description:'Manage tasks',priority:'P0'}],roles:[],entities:[],
   architecture:{frontend:{pages:['Dashboard'],components:[],visualDirection:'clean'},backend:{modules:[]},data:{rules:[]},security:[]}} as unknown as MasterSpecification;
-const body=(path:string,shell:string)=>path==='shared/application-schema.json'?JSON.stringify(applicationSchemaFixture):path===STYLES?css:path===SHELL?shell:path==='frontend/preview.html'?'<!doctype html><html><body><header>TaskPulse Fixture</header><main><button data-action="open">Open</button></main><script>document.body.dataset.ready="1"</script></body></html>':path==='package.json'?packageManifestFixture:path.endsWith('/lib/api.ts')?apiModuleFixture:path.endsWith('.tsx')?'export default function View(){return <main className="app-layout">Tasks</main>}':path.endsWith('.ts')?'export const value=1;':'fixture';
+const body=(path:string,shell:string)=>path===SHELL?shell:frontendFileFixture(path,['frontend/src/pages/Page1_Dashboard.tsx'],'TaskPulse Fixture');
+const shellWith=(markup:string)=>`import type {ShellProps} from '../lib/view-contract';\nexport default function Shell({onOpen}: ShellProps){return ${markup};}`;
 const respond=(path:string,shell:string)=>({files:[{path,content:body(path,shell),requirementIds:['REQ-001']}]});
 
 test('a generated file with undefined classes is retried once with the class list and the exact names',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'style-coverage-'));
   try{
     const prompts:Record<string,string[]>={};
-    const shells=['export function Shell(){return <header className="brand-navbar app-header"><nav className="nav-tab active">Tasks</nav></header>}','export function Shell(){return <header className="brand-navbar" style={{gap:8}}><nav className="nav-tab active">Tasks</nav></header>}'];
+    const shells=[shellWith('<header className="app-header brand-navbar"><nav className="app-nav active">Tasks</nav></header>'),shellWith('<header className="app-header" style={{gap:8}}><nav className="app-nav active">Tasks</nav></header>')];
     const result=await generateFrontendPages(spec,async(prompt,path)=>{(prompts[path]??=[]).push(prompt);return respond(path,shells[(prompts[path].length-1)%2]);},new GenerationEvidence(dir));
     assert.equal(prompts[SHELL].length,2,'one retry of Shell.tsx only');
-    assert.match(prompts[SHELL][0],/STYLESHEET: frontend\/src\/styles\.css is already generated and frozen\. It defines only these classes: \[[^\]]*"brand-navbar"/);
-    assert.match(prompts[SHELL][1],/THE PREVIOUS frontend\/src\/components\/Shell\.tsx WAS REJECTED: .*does not define: app-header\./);
-    assert.match(prompts[STYLES][0],/may use ONLY the class names it defines/);
-    assert.doesNotMatch(prompts[STYLES][0],/STYLESHEET: frontend/,'the stylesheet request has no class list to obey');
+    assert.match(prompts[SHELL][0],/STYLESHEET: frontend\/src\/styles\.css is written at the same time and defines exactly these classes[\s\S]*app-nav-item \(one navigation button\)/);
+    assert.match(prompts[SHELL][1],/THE PREVIOUS frontend\/src\/components\/Shell\.tsx WAS REJECTED: .*does not define: brand-navbar\./);
+    assert.match(prompts[STYLES][0],/use ONLY the class names below[\s\S]*app-nav-item \(one navigation button\)/);
     assert.ok(Object.entries(prompts).every(([path,list])=>path===SHELL||list.length===1),'accepted files are not requested again');
     assert.equal(result.files.find(file=>file.path===SHELL)?.content,shells[1]);
   }finally{await rm(dir,{recursive:true,force:true});}
@@ -79,8 +79,8 @@ test('a third response with undefined classes stops the build as resumable, befo
   const dir=await mkdtemp(join(tmpdir(),'style-coverage-stop-'));
   try{
     const seen:string[]=[];
-    await assert.rejects(generateFrontendPages(spec,async(_prompt,path)=>{seen.push(path);return respond(path,'export function Shell(){return <header className="app-header">x</header>}');},new GenerationEvidence(dir)),
-      (error:{code?:string;message?:string})=>error.code==='MODEL_FRONTEND_FILE_INVALID'&&/Shell\.tsx was rejected 3 times .*app-header/.test(error.message??'')&&/retry resumes here/.test(error.message??''));
+    await assert.rejects(generateFrontendPages(spec,async(_prompt,path)=>{seen.push(path);return respond(path,shellWith('<header className="brand-navbar">x</header>'));},new GenerationEvidence(dir)),
+      (error:{code?:string;message?:string})=>error.code==='MODEL_FRONTEND_FILE_INVALID'&&/Shell\.tsx was rejected 3 times .*brand-navbar/.test(error.message??'')&&/retry resumes here/.test(error.message??''));
     assert.deepEqual(seen.filter(path=>path===SHELL).length,3);
     assert.ok(!seen.some(path=>path.includes('/pages/')),'no page is requested after Shell.tsx fails');
   }finally{await rm(dir,{recursive:true,force:true});}

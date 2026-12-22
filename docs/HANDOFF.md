@@ -94,6 +94,15 @@ Prices from Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
 
+- 2026-12-22, faster builds. The rehearsal app needed about 380 seconds of generation because its files were requested one after another; Gemini wrote about 180 tokens a second. The model was not the limit, so it stays `gemini-3.8-flash`.
+  - Files are now written side by side (`file-graph.ts`). New file `frontend/src/lib/view-contract.ts` settles the props of the shell and every page; `style-vocabulary.ts` fixes the class names, and ForgeWeb adds plain rules for names a stylesheet leaves out. `preview.html` is written without CSS and shows the app's own stylesheet. `FORGEWEB_PARALLEL_REQUESTS=1` writes files one after another, with the same agreements.
+  - Budgets are reserved per running request. After a failure nothing new is requested, and running answers are saved for Resume. A 429 that names a pause of up to 30 seconds is waited out, twice at most.
+  - The Docker checks run together, and the restart check forks from a process that never loaded the app: 28.5 s became 8.8 s. A memory-only repository and a type error are still caught.
+  - Fixed on the way: `repository.transaction` is offered to the model but was rejected by the Python link check. New rule in the page requests against the due date bug below.
+  - Proof, offline: the rehearsal app, adapted to the agreements, went through the real workflow with a stand-in that answers at the recorded speed. 20 requests, up to 12 at once, 12 of 12 checks, 66 seconds from approval with tests running beside it. Not yet proven: how well the real model follows the new requests. The next paid build shows that. Expect 10 to 40 seconds more for each corrected file.
+  - Saved copies of unfinished builds from before this change are not reused. There were none.
+  - Checks: typecheck and build clean, 376 of 376 tests with the Docker tests on. With under 3 GB of free memory, run the suite with `--test-concurrency=6`; several suites at once made two Python tests time out.
+
 - 2026-12-22, two dead ends after the last file. The rehearsal build (23 calls, $0.361, all files written) stopped with MODEL_TEMPLATE_REUSE because its demo page shows "84.6%", a number the old ForgeWeb template also used. Resuming could never pass: accepted files are reused, so the same check fails again. Behind it was a second one: the file budget was 32 for up to seven pages, but an application has 28 files plus one per page, so every build with five or more pages failed at the end. Both earlier apps had four pages.
   - The template check now needs two of the template phrases. The file budget is 30 plus the approved pages (limit 42) and also applies to builds planned before this change.
   - Rules that only ran after the last file now run on each file, where it can still be corrected: package.json tools and scripts, Tailwind in styles.css, contractRoute calls in api.ts, the default export of App.tsx, product name, template wording and requested cream background in the preview, and missing modules or repository methods in the backend.

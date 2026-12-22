@@ -11,8 +11,8 @@ import { createGenerationProviderFromEnv, GeminiGenerationProvider, type Applica
 import { GenerationEvidence } from "../providers/generation-evidence.ts";
 import { emptyUsage, estimateCostUsd, priceFor, withUsage } from "../providers/usage.ts";
 import { DEFAULT_GEMINI_MODEL } from "../providers/model-registry.ts";
-import { generateFrontendPages } from "../generation/page-generation.ts";
-import {apiModuleFixture,applicationSchemaFixture,packageManifestFixture} from "./fixtures/application-schema.ts";
+import { frontendPagePaths, generateFrontendPages } from "../generation/page-generation.ts";
+import { frontendFileFixture } from "./fixtures/frontend-files.ts";
 import type { MasterSpecification } from "../domain.ts";
 
 // Every test here is offline: fetch is mocked or never reached. No paid request is made.
@@ -167,12 +167,7 @@ test("staged Gemini files start at the cap the truncation retry used, never repe
   const dir = await mkdtemp(join(tmpdir(), "gemini-caps-"));
   try {
     const spec = await fullSpecification();
-    const content = (path: string) => path === "shared/application-schema.json" ? JSON.stringify(applicationSchemaFixture)
-      : path === "frontend/preview.html" ? '<!doctype html><html><body><header>Cafe Fixture</header><main><button data-action="open">Open</button></main><script>document.body.dataset.ready="1"</script></body></html>'
-      : path === "package.json" ? packageManifestFixture
-      : path.endsWith("/lib/api.ts") ? apiModuleFixture
-      : path === "frontend/src/lib/api.ts" ? 'import { contractRoute1 } from "./contracts";\nexport const listItems = () => contractRoute1({}, undefined);\n'
-      : path.endsWith(".tsx") ? "export default function View(){return <main>Test</main>}" : path.endsWith(".ts") ? "export const value=1;" : "fixture";
+    const content = (path: string) => frontendFileFixture(path, frontendPagePaths(spec), "Cafe Fixture");
     const sent: Array<{ path: string; cap: number }> = [];
     let truncatePreview = false;
     t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
@@ -185,8 +180,8 @@ test("staged Gemini files start at the cap the truncation retry used, never repe
     const provider = () => new GeminiGenerationProvider("key", "gemini-3.8-flash", new GenerationEvidence(dir), { staged: true });
 
     await provider().generateFrontendManifest(spec);
-    assert.equal(sent.length, 11, "one request per file; nothing was repeated");
-    assert.deepEqual(sent.filter(({ path }) => path !== "frontend/preview.html").map(({ cap }) => cap), Array(10).fill(12_000), "schema and source files: 2 × 6,000");
+    assert.equal(sent.length, 12, "one request per file; nothing was repeated");
+    assert.deepEqual(sent.filter(({ path }) => path !== "frontend/preview.html").map(({ cap }) => cap), Array(11).fill(12_000), "schema and source files: 2 × 6,000");
     assert.deepEqual(sent.filter(({ path }) => path === "frontend/preview.html").map(({ cap }) => cap), [16_000], "preview: 2 × 8,000");
 
     // A truncation at the 16,000 ceiling is billed once and stops; it is not sent again at the same cap.
@@ -212,7 +207,7 @@ test("a rejected staged frontend file is retried on its own with its source, twi
   const dir = await mkdtemp(join(tmpdir(), "page-retry-"));
   try {
     const spec = await fullSpecification();
-    const good = (path: string) => ({ path, content: path === "shared/application-schema.json" ? JSON.stringify(applicationSchemaFixture) : path === "frontend/preview.html" ? '<!doctype html><html><body><header>Cafe Fixture</header><main><button data-action="open">Open</button></main><script>document.body.dataset.ready="1"</script></body></html>' : path === "package.json" ? packageManifestFixture : path.endsWith("/lib/api.ts") ? apiModuleFixture : path.endsWith(".tsx") ? "export default function View(){return <main>Test</main>}" : path.endsWith(".ts") ? "export const value=1;" : "fixture", requirementIds: ["REQ-001"] });
+    const good = (path: string) => ({ path, content: frontendFileFixture(path, frontendPagePaths(spec), "Cafe Fixture"), requirementIds: ["REQ-001"] });
     const requested: string[] = [];
     let broken = 1;
     const result = await generateFrontendPages(spec, async (prompt, path) => {

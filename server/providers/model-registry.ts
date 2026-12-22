@@ -12,7 +12,10 @@ export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 export const GENERATION_TASKS: GenerationTask[] = ["planning", "frontend", "backend", "repair", "edit"];
 const MODEL_ID = /^[a-z0-9][a-z0-9.-]{1,79}$/;
 
-export function geminiModelConfiguration(environment: Record<string, string | undefined>): { model: string; models: TaskModels; timeoutMs: number } {
+/** Files requested from Gemini at the same time. More than an app has independent files gains nothing. */
+export const DEFAULT_PARALLEL_REQUESTS = 12;
+
+export function geminiModelConfiguration(environment: Record<string, string | undefined>): { model: string; models: TaskModels; timeoutMs: number; parallel: number } {
   const model = validModel(environment.FORGEWEB_GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL, "FORGEWEB_GEMINI_MODEL");
   const models: TaskModels = {};
   for (const task of GENERATION_TASKS) {
@@ -22,7 +25,9 @@ export function geminiModelConfiguration(environment: Record<string, string | un
   }
   const seconds = Number(environment.FORGEWEB_GEMINI_TIMEOUT_SECONDS);
   const timeoutMs = Number.isFinite(seconds) && seconds >= 10 ? Math.min(seconds, 290) * 1000 : 180_000;
-  return { model, models, timeoutMs };
+  const requests = Number(environment.FORGEWEB_PARALLEL_REQUESTS || DEFAULT_PARALLEL_REQUESTS);
+  const parallel = Number.isInteger(requests) && requests >= 1 ? Math.min(requests, 24) : DEFAULT_PARALLEL_REQUESTS;
+  return { model, models, timeoutMs, parallel };
 }
 
 function validModel(value: string, name: string): string {

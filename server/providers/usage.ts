@@ -34,7 +34,7 @@ export type UsageTotals = {
   recent: ModelCall[];
 };
 
-type Meter = { totals: UsageTotals; maxOutputTokens: number; maxInputTokens: number; onChange?: (totals: UsageTotals) => void };
+type Meter = { totals: UsageTotals; maxOutputTokens: number; maxInputTokens: number; onChange?: (totals: UsageTotals) => void; reserved: { calls: number; output: number; input: number }; released: Array<() => void> };
 
 const storage = new AsyncLocalStorage<Meter>();
 let defaultMaxOutputTokens = 200_000;
@@ -81,7 +81,7 @@ export function emptyUsage(): UsageTotals {
 }
 
 export function withUsage<T>(totals: UsageTotals, operation: () => Promise<T>, onChange?: (totals: UsageTotals) => void, maxOutputTokens = defaultMaxOutputTokens, maxInputTokens = defaultMaxInputTokens): Promise<T> {
-  return storage.run({ totals, maxOutputTokens, maxInputTokens, onChange }, operation);
+  return storage.run({ totals, maxOutputTokens, maxInputTokens, onChange, reserved: { calls: 0, output: 0, input: 0 }, released: [] }, operation);
 }
 
 /**
@@ -117,6 +117,31 @@ export function outputTokenCap(requested: number, provider = "provider"): number
   return cap;
 }
 
+/**
+ * Reserves the budget of one request while it is running, so requests sent at the same time
+ * cannot overshoot the build's limits together. A request that does not fit beside the
+ * running ones waits for them; one that does not fit on its own is clamped or refused by
+ * the two rules above. `release` must be called after the request has been recorded.
+ */
+export async function reserveModelCall(requestedOutput: number, provider: string, estimatedInputTokens: number): Promise<{ cap: number; release: () => void }> {
+  const meter = storage.getStore();
+  if (!meter) return { cap: requestedOutput, release: () => undefined };
+  const { totals, maxOutputTokens, maxInputTokens, reserved } = meter;
+  const fits = () => (maxOutputTokens === 0 || totals.outputTokens + reserved.output + requestedOutput <= maxOutputTokens)
+    && (maxInputTokens === 0 || totals.inputTokens + reserved.input + estimatedInputTokens <= maxInputTokens);
+  while (reserved.calls > 0 && !fits()) await new Promise<void>((resolve) => { meter.released.push(resolve); });
+  assertWithinBudget(provider, estimatedInputTokens);
+  const cap = outputTokenCap(requestedOutput, provider);
+  reserved.calls++; reserved.output += cap; reserved.input += estimatedInputTokens;
+  let open = true;
+  return { cap, release: () => {
+    if (!open) return;
+    open = false;
+    reserved.calls--; reserved.output -= cap; reserved.input -= estimatedInputTokens;
+    for (const wake of meter.released.splice(0)) wake();
+  } };
+}
+
 /** Below this, a clamped request would truncate rather than return usable output. */
 export const MIN_USEFUL_OUTPUT_TOKENS = 1_024;
 
@@ -136,7 +161,7 @@ export function recordModelCall(call: Omit<ModelCall, "at">): void {
   totals.lastProvider = call.provider;
   totals.lastModel = call.model;
   totals.lastTask = call.task;
-  totals.recent = [...totals.recent, { ...call, at: new Date().toISOString() }].slice(-20);
+  totals.recent = [...totals.recent, { ...call, at: new Date().toISOString() }].slice(-40);
   meter.onChange?.(totals);
 }
 

@@ -133,7 +133,8 @@ export class ProjectRuntime {
       const volume=this.environment.FORGEWEB_RUNTIME_NODE_VOLUME??'forgeweb-runtime-node-deps-v1';
       // Inspect first: a missing prepared volume must not silently become an empty volume.
       await this.docker(['volume','inspect',volume,'--format','{{.Name}}']);
-      await this.isolated(name,90,'The React typecheck and build',seconds=>['run','--rm','--name',name,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--memory','512m','--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,size=128m','--mount',`type=bind,src=${root},dst=/app,readonly`,...(output?['--mount',`type=bind,src=${output},dst=/preview-out`]:[]),'--mount',`type=volume,src=${volume},dst=/app/node_modules,volume-subpath=node_modules,readonly`,'-w','/app','node:22-bookworm-slim','timeout',String(seconds),'sh','-c','node node_modules/typescript/bin/tsc --noEmit -p tsconfig.json && node node_modules/vite/bin/vite.js build --config /app/validation.config.mjs --configLoader native']);
+      const react=()=>this.isolated(name,90,'The React typecheck and build',seconds=>['run','--rm','--name',name,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--memory','512m','--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,size=128m','--mount',`type=bind,src=${root},dst=/app,readonly`,...(output?['--mount',`type=bind,src=${output},dst=/preview-out`]:[]),'--mount',`type=volume,src=${volume},dst=/app/node_modules,volume-subpath=node_modules,readonly`,'-w','/app','node:22-bookworm-slim','timeout',String(seconds),'sh','-c','node node_modules/typescript/bin/tsc --noEmit -p tsconfig.json && node node_modules/vite/bin/vite.js build --config /app/validation.config.mjs --configLoader native']);
+      if(output)await react();
       check.status='passed';check.evidence='TypeScript compiler and Vite build passed in a network-disabled container; generated package scripts were not executed.';
       if(!output){
         check.status='failed';check.name='Isolated frontend and backend verification';
@@ -141,14 +142,20 @@ export class ProjectRuntime {
         await this.docker(['volume','inspect',pythonVolume,'--format','{{.Name}}']);
         const runBackend=(script:string,suffix:string)=>this.isolated(name+suffix,60,'The backend check',seconds=>['run','--rm','--name',name+suffix,'--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--memory','512m','--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,size=128m','--mount',`type=bind,src=${root},dst=/app,readonly`,'--mount',`type=volume,src=${pythonVolume},dst=/deps,readonly`,'-e','PYTHONPATH=/deps:/app/backend','-e','PYTHONDONTWRITEBYTECODE=1','-e','APP_DATABASE_PATH=/tmp/forgeweb-verification.sqlite3','-w','/app/backend','python:3.12-slim','timeout',String(seconds),'python','-c',script]);
         const canonical=files.some(file=>file.path==='shared/application-schema.json');
-        const independent=canonical?await runBackend(schemaWorkflowVerification,'-independent'):'';
+        // Three isolated containers with their own disposable databases, so they run together.
+        // Every one finishes; the first failure in this order is the one reported and repaired.
+        const [frontendRun,independentRun,backendRun]=await Promise.allSettled([react(),canonical?runBackend(schemaWorkflowVerification,'-independent'):Promise.resolve(''),runBackend(backendVerification,'-backend')]);
+        const finished=(run:PromiseSettledResult<string>):string=>{if(run.status==='rejected')throw run.reason;return run.value;};
+        // A React failure keeps its own name, as when the backend checks had not started yet.
+        if(frontendRun.status==='rejected'){check.name='Isolated React typecheck and build';throw frontendRun.reason;}
+        const independent=finished(independentRun);
         if(canonical){
           const line=independent.split('\n').findLast(value=>value.startsWith('FORGEWEB_SCHEMA_WORKFLOWS '));
           const evidence=line?JSON.parse(line.slice('FORGEWEB_SCHEMA_WORKFLOWS '.length)):undefined;
           const contract=JSON.parse(files.find(file=>file.path==='shared/application-schema.json')!.content);
           if(evidence?.status!=='passed'||evidence.routesCovered!==contract.routes.length||!(evidence.steps>0)||!(evidence.assertions>0))throw new Error('Independent workflows did not return complete passing execution evidence.');
         }
-        const result=await runBackend(backendVerification,'-backend');
+        const result=finished(backendRun);
         if(!result.includes('FORGEWEB_BACKEND_EVIDENCE'))throw new Error('Backend verifier returned no execution evidence.');
         check.status='passed';check.evidence='React compiled. Backend tests executed against disposable SQLite, plus business GET readiness probes. '+result.slice(-1600)+(canonical?' Independent canonical workflow evidence: '+independent.slice(-1400):' Legacy application: schema-first workflow coverage is not established.');
       }

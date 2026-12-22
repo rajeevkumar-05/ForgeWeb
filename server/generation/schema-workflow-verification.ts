@@ -1,5 +1,5 @@
 // Run in a fresh, network-disabled Python process before generated tests can seed its database.
-export const schemaWorkflowVerification = String.raw`import os,json,re,sys,subprocess
+export const schemaWorkflowVerification = String.raw`import os,json,re,sys,subprocess,threading
 from pathlib import Path
 from urllib.parse import urlsplit,quote
 os.environ['APP_DATABASE_PATH']='/tmp/forgeweb-independent-workflows.sqlite3'
@@ -88,14 +88,47 @@ def equal_json(left,right):
     if isinstance(left,list): return len(left)==len(right) and all(equal_json(a,b) for a,b in zip(left,right))
     if isinstance(left,dict): return left.keys()==right.keys() and all(equal_json(left[key],right[key]) for key in left)
     return left==right
-restart_probe="""import sys,json
-from app.main import app
+# Every read after a change is repeated by a new process that has never run the application.
+# The helper loads only third-party libraries once and forks for each read; each child then
+# imports the application from its source, so nothing it answers can come from memory.
+restart_helper="""import sys,json,os,traceback
+import fastapi,pydantic
 from fastapi.testclient import TestClient
-payload=json.loads(sys.stdin.read())
-with TestClient(app) as client:
-    response=client.get(payload['path'],cookies=payload['cookies'])
-    print('FORGEWEB_RESTART_READ '+json.dumps({'status':response.status_code,'body':response.json() if response.content else None}))
+for line in sys.stdin:
+    payload=json.loads(line)
+    sys.stdout.flush()
+    child=os.fork()
+    if child==0:
+        code=1
+        try:
+            assert not any(name=='app' or name.startswith('app.') for name in sys.modules),'Application is already loaded'
+            from app.main import app
+            with TestClient(app) as client:
+                response=client.get(payload['path'],cookies=payload['cookies'])
+                print('FORGEWEB_RESTART_READ '+json.dumps({'status':response.status_code,'body':response.json() if response.content else None}))
+            code=0
+        except BaseException: traceback.print_exc()
+        finally:
+            sys.stdout.flush();sys.stderr.flush();os._exit(code)
+    _,status=os.waitpid(child,0)
+    print('FORGEWEB_RESTART_DONE '+str(os.waitstatus_to_exitcode(status)),flush=True)
 """
+restart=subprocess.Popen([sys.executable,'-c',restart_helper],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+def restart_read(target,cookies):
+    # A read that never answers ends the helper after 30 seconds, as a failed check.
+    timer=threading.Timer(30,restart.kill);timer.start()
+    try:
+        restart.stdin.write(json.dumps({'path':target,'cookies':cookies})+'\n');restart.stdin.flush()
+        found=None
+        while True:
+            line=restart.stdout.readline()
+            assert line,'Restart persistence probe failed'
+            if line.startswith('FORGEWEB_RESTART_READ '): found=json.loads(line[len('FORGEWEB_RESTART_READ '):])
+            if line.startswith('FORGEWEB_RESTART_DONE '):
+                assert line.split()[1]=='0','Restart persistence probe failed'
+                assert found is not None,'Restart persistence probe returned no evidence'
+                return found
+    finally: timer.cancel()
 covered=set();steps=0;assertions=0;mutation_samples={};negative_checks=0;durability_checks=0;mutated=False
 with TestClient(app) as client:
     for workflow in schema['workflows']:
@@ -110,11 +143,7 @@ with TestClient(app) as client:
             value=response.json() if response.content else None
             durable=None
             if step['method']=='GET' and mutated:
-                probe=subprocess.run([sys.executable,'-c',restart_probe],input=json.dumps({'path':target,'cookies':dict(client.cookies)}),text=True,capture_output=True,timeout=30)
-                assert probe.returncode==0,'Restart persistence probe failed'
-                lines=[line for line in probe.stdout.splitlines() if line.startswith('FORGEWEB_RESTART_READ ')]
-                assert lines,'Restart persistence probe returned no evidence'
-                durable=json.loads(lines[-1][len('FORGEWEB_RESTART_READ '):])
+                durable=restart_read(target,dict(client.cookies))
                 assert durable['status']==response.status_code,'Restart persistence status differs from live response'
                 if not step['assertions']: assert equal_json(durable['body'],value),'Restart persistence response differs'
                 durability_checks+=1
@@ -165,6 +194,7 @@ with TestClient(app) as client:
             negative_checks+=1
 assert all((route['method'],route['path']) in covered for route in routes),'Independent workflows do not successfully cover all declared routes'
 assert assertions>0,'Independent workflows contain no value assertions'
+restart.stdin.close();restart.wait(timeout=30)
 if mutated: assert durability_checks>0,'No independent persisted read was executed after mutation'
 print('FORGEWEB_SCHEMA_WORKFLOWS '+json.dumps({'status':'passed','workflows':len(schema['workflows']),'steps':steps,'assertions':assertions,'negativeChecks':negative_checks,'restartReads':durability_checks,'routesCovered':len(covered),'limitations':'Executed schema API scenarios and process-restart reads; browser journeys and unmodeled business rules still need separate evidence.'}))
 `;
