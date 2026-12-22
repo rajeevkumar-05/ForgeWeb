@@ -94,6 +94,13 @@ Prices from Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
 
+- 2026-12-23, repairs that could not work. ClassTrack (`build_8c2e8d9b836e4a3a91c9`, the first real build with a Stitch design, $0.301) stopped at validation. `main.py` called `application_service.ensure_seed_data()`, which the service does not have: both files are written at the same time. Without that line its files pass every check.
+  - The repair was not told the cause. The error was cut to 2,000 characters before `failureEvidence` chose its lines, and the cause is at the end. Credentials are now removed without shortening.
+  - The repair saw 12,000 characters of a 13,161-character file and wrote the missing half again. Build repairs now use `selectEditContext`, like AI edits: whole files, with the modules they work with.
+  - A repair that breaks the source (`newSourceIssues`) is refused before it is saved, and the next attempt is told why.
+  - `validatePythonModuleLinks` now reports imported names and attributes that the other generated file does not have, so such a file is corrected on its own while it is written. All 13 good saved projects and versions still pass. `main.py` is told not to use the service. Tests: `python-attribute-links.test.ts`, `build-resilience.test.ts`.
+  - Measured: about 1.5 to 2 minutes without Stitch (SpendWise passed first time in 87 seconds of work, $0.229), about 3.5 minutes with it.
+
 - 2026-12-22, Google Stitch checked with a real key. ForgeWeb's own designer made a SpendWise design in 126 seconds (39,950 characters), and the connections panel connected and read it.
   - Two faults kept the design out of the finished app. Stitch writes its palette, fonts and corners only in its Tailwind configuration script, and scripts were removed first, so the reference had no colours. The staged stylesheet request, which sets every colour, never received the design at all.
   - `stitch-theme.ts` reads those values as text without running the script; ZIP imports keep them too. The stylesheet request now carries the look without the page's text. Requests without a design are unchanged, so saved files stay usable. Tests: `stitch-theme.test.ts`.

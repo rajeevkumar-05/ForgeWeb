@@ -128,7 +128,7 @@ test('Gemini retries only routes.py with the exact contract violation, then acce
     const request=JSON.parse(init.body as string);
     const path=request.generationConfig.responseJsonSchema.properties.files.items.properties.path.enum[0];
     prompts.push(request.contents[0].parts[0].text);
-    const content=path.endsWith('routes.py')?routes(routeCalls++===0?good.replace(', status_code=status.HTTP_201_CREATED',''):good).content:path.endsWith('main.py')?main('app.include_router(router)').content:path.endsWith('contracts.py')?contracts.content:'VALUE = 1\n';
+    const content=path.endsWith('routes.py')?routes(routeCalls++===0?good.replace(', status_code=status.HTTP_201_CREATED',''):good).content:path.endsWith('main.py')?main('app.include_router(router)').content:path.endsWith('contracts.py')?contracts.content:path.endsWith('application_service.py')?'service = None\n\ndef current_user():\n    return None\n':'VALUE = 1\n';
     return new Response(JSON.stringify({usageMetadata:{promptTokenCount:10,candidatesTokenCount:10},candidates:[{finishReason:'STOP',content:{parts:[{text:JSON.stringify({files:[{path,content,requirementIds:['REQ-1']}]})}]}}]}));
   });
   const result=await new GeminiGenerationProvider('key').generateBackendManifest(spec);

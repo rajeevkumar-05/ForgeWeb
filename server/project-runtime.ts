@@ -38,9 +38,11 @@ rows=[json.loads(r[0]) if len(r[0])<=8192 else {'notice':'Large record omitted f
 total=db.execute('SELECT count(*) FROM records WHERE collection=?',(collection,)).fetchone()[0]
 print(json.dumps({'collections':collections,'rows':rows,'total':total}));db.close()`;
 
+/** Hides credentials without shortening, so the end of an error message is kept. */
+export const redactText=(value:string):string=>value.replace(/(?:gsk_|sk-or-v1-|AIza)[A-Za-z0-9_-]+/g,'[redacted]').replace(/((?:password|token|secret|api_key)\s*[:=]\s*)[^\s,;]+/gi,'$1[redacted]');
 export function redactStorage(value:unknown,depth=0):unknown{
   if(depth>6)return '[nested data]';
-  if(typeof value==='string')return value.replace(/(?:gsk_|sk-or-v1-|AIza)[A-Za-z0-9_-]+/g,'[redacted]').replace(/((?:password|token|secret|api_key)\s*[:=]\s*)[^\s,;]+/gi,'$1[redacted]').slice(0,2000);
+  if(typeof value==='string')return redactText(value).slice(0,2000);
   if(Array.isArray(value))return value.slice(0,25).map(item=>redactStorage(item,depth+1));
   if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).slice(0,50).map(([key,item])=>[key,/password|secret|token|credential|authorization|cookie|api.?key/i.test(key)?'[redacted]':redactStorage(item,depth+1)]));
   return value;
@@ -61,7 +63,7 @@ export class ProjectRuntime {
   private partialBusy=new Set<string>();
   constructor(workspace:ProjectWorkspaceService,dataDirectory:string,environment:Record<string,string|undefined>=process.env){this.workspace=workspace;this.dataDirectory=dataDirectory;this.environment=environment;workspace.setCompiler?.(files=>this.compile(files),()=>this.assertValidatorReady());}
   private async docker(args:string[],timeout=30_000):Promise<string>{
-    return new Promise((resolveResult,reject)=>execFile('docker',args,{windowsHide:true,timeout,maxBuffer:512*1024},(error,stdout,stderr)=>error?reject(new ApiError(503,error.killed||error.code===124?'RUNTIME_TIMEOUT':args[0]==='run'&&error.code===125?'RUNTIME_NOT_STARTED':'RUNTIME_DOCKER_FAILED',`Docker ${args[0]} failed or timed out. ${failureEvidence(String(redactStorage(stderr+'\n'+stdout)))}`)):resolveResult((stdout+(args[0]==='logs'?stderr:'')).trim())));
+    return new Promise((resolveResult,reject)=>execFile('docker',args,{windowsHide:true,timeout,maxBuffer:512*1024},(error,stdout,stderr)=>error?reject(new ApiError(503,error.killed||error.code===124?'RUNTIME_TIMEOUT':args[0]==='run'&&error.code===125?'RUNTIME_NOT_STARTED':'RUNTIME_DOCKER_FAILED',`Docker ${args[0]} failed or timed out. ${failureEvidence(redactText(stderr+'\n'+stdout))}`)):resolveResult((stdout+(args[0]==='logs'?stderr:'')).trim())));
   }
   /**
    * Runs one isolated check. A timeout usually means a busy or cold machine, so it is
@@ -163,7 +165,7 @@ export class ProjectRuntime {
         if(!result.includes('FORGEWEB_BACKEND_EVIDENCE'))throw new Error('Backend verifier returned no execution evidence.');
         check.status='passed';check.evidence='React compiled. Backend tests executed against disposable SQLite, plus business GET readiness probes. '+result.slice(-1600)+(canonical?' Independent canonical workflow evidence: '+independent.slice(-1400):' Legacy application: schema-first workflow coverage is not established.');
       }
-    }catch(error){if(error instanceof ApiError&&error.code==='VALIDATOR_UNAVAILABLE')throw error;check.evidence=failureEvidence(String(redactStorage(error instanceof Error?error.message:'Isolated compilation failed')),EVIDENCE_LIMIT+100);}
+    }catch(error){if(error instanceof ApiError&&error.code==='VALIDATOR_UNAVAILABLE')throw error;check.evidence=failureEvidence(redactText(error instanceof Error?error.message:'Isolated compilation failed'),EVIDENCE_LIMIT+100);}
     finally{await this.docker(['rm','-f',name]).catch(()=>{});if(!output){await this.docker(['rm','-f',name+'-backend']).catch(()=>{});await this.docker(['rm','-f',name+'-independent']).catch(()=>{});}if(root)await rm(root,{recursive:true,force:true}).catch(()=>{});}
     return check;
   }

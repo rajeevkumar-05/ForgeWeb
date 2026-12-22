@@ -124,6 +124,109 @@ if payload['links'] and not errors:
      if expected in {'string','number','boolean'}:
       supported={'string':{'str','date','datetime'},'number':{'int','float'},'boolean':{'bool'}}[expected]
       if not scalar_types(response[field]) & supported: errors.append('JSON contract '+name+'.'+field+': expected '+expected+', backend declares '+annotation)
+ scopes={}
+ def scope(module):
+  if module in scopes: return scopes[module]
+  source=modules[module]['content']
+  found={'names':set(),'classes':{},'instances':{},'open':source.strip()=='pass'}
+  scopes[module]=found
+  assigned={}
+  def visit(body):
+   for node in body:
+    if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):
+     found['names'].add(node.name)
+     if node.name=='__getattr__': found['open']=True
+     if isinstance(node,ast.ClassDef): found['classes'][node.name]=node
+     continue
+    if isinstance(node,(ast.Import,ast.ImportFrom)):
+     for alias in node.names:
+      if alias.name=='*': found['open']=True
+      found['names'].add(alias.asname or alias.name.split('.')[0])
+     continue
+    for part in ast.walk(node):
+     if isinstance(part,ast.Name) and isinstance(part.ctx,ast.Store):
+      found['names'].add(part.id)
+      assigned[part.id]=assigned.get(part.id,0)+1
+     if isinstance(part,ast.Name) and part.id in {'globals','exec','setattr'}: found['open']=True
+    value=getattr(node,'value',None)
+    targets=node.targets if isinstance(node,ast.Assign) else [node.target] if isinstance(node,ast.AnnAssign) else []
+    if isinstance(value,ast.Call) and isinstance(value.func,ast.Name) and len(targets)==1 and isinstance(targets[0],ast.Name): found['instances'][targets[0].id]=value.func.id
+    for field in ('body','orelse','finalbody'): visit(getattr(node,field,None) or [])
+    for handler in getattr(node,'handlers',[]): visit(handler.body)
+  visit(ast.parse(source).body)
+  for name,count in assigned.items():
+   if count>1: found['instances'].pop(name,None)
+  return found
+ def members(module,name,seen=()):
+  # None means that the attributes of this class cannot be known from its source.
+  known=scope(module)
+  node=known['classes'].get(name)
+  if node is None or name in seen: return None
+  result=set()
+  for base in node.bases:
+   if not isinstance(base,ast.Name): return None
+   if base.id=='object': continue
+   inheritedNames=members(module,base.id,(*seen,name))
+   if inheritedNames is None: return None
+   result|=inheritedNames
+  if node.keywords or any(ast.unparse(item).split('(')[0].split('.')[-1]!='dataclass' for item in node.decorator_list): return None
+  for part in node.body:
+   if isinstance(part,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)): result.add(part.name)
+   elif not isinstance(part,(ast.Expr,ast.Pass)): result|={item.id for item in ast.walk(part) if isinstance(item,ast.Name) and isinstance(item.ctx,ast.Store)}
+  if result & {'__getattr__','__getattribute__'}: return None
+  for part in ast.walk(node):
+   if isinstance(part,ast.Attribute) and isinstance(part.ctx,ast.Store): result.add(part.attr)
+   if isinstance(part,ast.Attribute) and part.attr=='__dict__' or isinstance(part,ast.Name) and part.id in {'setattr','vars'}: return None
+  return result
+ def bindings(node):
+  counts={}
+  for part in ast.walk(node):
+   names=[part.id] if isinstance(part,ast.Name) and not isinstance(part.ctx,ast.Load) else [part.arg] if isinstance(part,ast.arg) else [part.name] if isinstance(part,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)) else [alias.asname or alias.name.split('.')[0] for alias in part.names] if isinstance(part,(ast.Import,ast.ImportFrom)) else [part.name] if isinstance(part,ast.ExceptHandler) and part.name else []
+   for name in names: counts[name]=counts.get(name,0)+1
+  return counts
+ def check_attributes(item,node,name,allowed,owner):
+  for part in ast.walk(node):
+   if isinstance(part,ast.Attribute) and isinstance(part.ctx,ast.Load) and isinstance(part.value,ast.Name) and part.value.id==name and part.attr not in allowed and not part.attr.startswith('__'):
+    errors.append(item['path']+':'+str(part.lineno)+': '+name+' has no attribute '+part.attr+'. '+owner+' has only: '+', '.join(sorted(value for value in allowed if not value.startswith('__')))[:400])
+ for module,item in modules.items():
+  tree=ast.parse(item['content'])
+  bound=bindings(tree)
+  imported={}
+  for node in ast.walk(tree):
+   if not isinstance(node,ast.ImportFrom): continue
+   target=node.module or ''
+   if node.level:
+    parent=(module if item['path'].endswith('/__init__.py') else module.rsplit('.',1)[0]).split('.')
+    target='.'.join(parent[:len(parent)-node.level+1]+([target] if target else []))
+   target=target.removeprefix('backend.')
+   for alias in node.names:
+    local=alias.asname or alias.name
+    if target+'.'+alias.name in modules:
+     used=scope(target+'.'+alias.name)
+     if not used['open'] and bound.get(local)==1: check_attributes(item,tree,local,used['names'],target+'.'+alias.name)
+     continue
+    if target not in modules or alias.name=='*': continue
+    used=scope(target)
+    if used['open']: continue
+    if alias.name not in used['names']:
+     errors.append(item['path']+':'+str(node.lineno)+': '+target+' does not define '+alias.name+'. It has only: '+', '.join(sorted(value for value in used['names'] if not value.startswith('__')))[:400])
+     continue
+    if alias.name in used['classes']: imported[local]=(target,alias.name)
+    owner=used['instances'].get(alias.name)
+    allowed=members(target,owner) if owner else None
+    if allowed is not None and bound.get(local)==1: check_attributes(item,tree,local,allowed,owner)
+  for name in scope(module)['classes']: imported.setdefault(name,(module,name))
+  for node in ast.walk(tree):
+   if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):
+    inside=bindings(node)
+    for argument in [*node.args.posonlyargs,*node.args.args,*node.args.kwonlyargs]:
+     annotation=argument.annotation
+     if isinstance(annotation,ast.Name) and annotation.id in imported and inside.get(argument.arg)==1 and bound.get(annotation.id)==1:
+      allowed=members(*imported[annotation.id])
+      if allowed is not None: check_attributes(item,node,argument.arg,allowed,annotation.id)
+   if isinstance(node,ast.ClassDef) and node in tree.body:
+    allowed=members(module,node.name)
+    if allowed is not None and not any(isinstance(part,ast.ClassDef) for part in ast.walk(node) if part is not node): check_attributes(item,node,'self',allowed,node.name)
  for module,item in modules.items():
   tree=ast.parse(item['content'])
   repositories={'repository','repo'}

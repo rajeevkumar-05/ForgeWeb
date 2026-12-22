@@ -1,4 +1,6 @@
 import type { GeneratedFile, ValidationCheck } from "../domain.ts";
+import { validatePythonModuleLinks } from "../python-validation.ts";
+import { frontendSourceIssues } from "./frontend-quality.ts";
 
 /**
  * Maps validator evidence (tsc/Vite paths, Python tracebacks, pytest node IDs,
@@ -33,6 +35,30 @@ export function affectedPaths(evidence: string, files: GeneratedFile[]): string[
     for (const path of ["backend/app/services/application_service.py", "backend/app/api/routes.py", "backend/app/models/domain.py", "backend/app/main.py"]) if (known.has(path)) found.add(path);
   }
   return [...found].slice(0, 8);
+}
+
+const BACKEND = ["app/schemas/generated_contracts.py", "app/schemas/contracts.py", "app/models/domain.py", "app/services/application_service.py", "app/api/routes.py", "app/main.py"].map((path) => `backend/${path}`);
+const FRONTEND = ["contracts.ts", "api.ts", "view-contract.ts"].map((name) => `frontend/src/lib/${name}`);
+
+/** The affected files and the modules they work with. All of them are sent whole. */
+export function repairSourcePaths(paths: string[], files: GeneratedFile[]): string[] {
+  const known = new Set(files.map((file) => file.path));
+  const related = [...(paths.some((path) => path.startsWith("backend/")) ? BACKEND : []), ...(paths.some((path) => /^frontend\/src\/.*\.tsx?$/.test(path)) ? FRONTEND : [])];
+  return [...new Set([...paths, ...related])].filter((path) => known.has(path));
+}
+
+/** What a change broke: problems the files did not have before it. */
+export async function newSourceIssues(before: GeneratedFile[], after: GeneratedFile[], modified: string[]): Promise<string[]> {
+  const python = modified.some((path) => path.endsWith(".py")), frontend = modified.some((path) => path.startsWith("frontend/") || path === "package.json");
+  const issues = async (files: GeneratedFile[]) => {
+    const links = python ? await validatePythonModuleLinks(files) : undefined;
+    return [...(links?.status === "failed" ? links.evidence.split("; ") : []), ...(frontend ? frontendSourceIssues(files) : [])];
+  };
+  const found = await issues(after);
+  if (!found.length) return [];
+  // The change moves lines, so line numbers do not make an old problem a new one.
+  const plain = (issue: string) => issue.replace(/:\d+/g, ""), known = new Set((await issues(before)).map(plain));
+  return found.filter((issue) => !known.has(plain(issue)));
 }
 
 /**

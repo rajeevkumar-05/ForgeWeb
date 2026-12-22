@@ -7,6 +7,7 @@ import type {GeneratedFile,MasterSpecification} from '../domain.ts';
 import {ApiError} from '../lib.ts';
 import type {EditPatch} from '../generation/project-edit.ts';
 import {failureEvidence,failureSummary} from '../generation/failure-evidence.ts';
+import {redactText} from '../project-runtime.ts';
 import {affectedPaths} from '../generation/repair-loop.ts';
 import {classifyHttpFailure} from '../providers/errors.ts';
 import {GeminiGenerationProvider,createGenerationProviderFromEnv,type ApplicationGenerationProvider} from '../providers/generation-provider.ts';
@@ -149,4 +150,31 @@ test('files the editor asks for are sent with its next attempt',()=>approved(asy
   await workflow.confirm(buildId);const view=await wait(workflow,buildId,['completed','failed']);
   assert.equal(view.status,'completed',view.error?.message);assert.equal(prompts.length,2);
   assert.match(prompts[1],/Affected files[^\n]*backend\/app\/main\.py/);assert.doesNotMatch(prompts[0],/Affected files[^\n]*main\.py/);
+}));
+
+test('the end of a long error is kept, because that is where the cause is',()=>{
+  const library=Array.from({length:60},(_,index)=>`  File "/deps/starlette/layer_${index}.py", line ${index}, in __call__\n    await self.app(scope, receive, send)`).join('\n');
+  const text=`Traceback (most recent call last):\n${library}\n  File "/app/backend/app/main.py", line 12, in lifespan\n    application_service.ensure_seed_data()\nAttributeError: 'ApplicationService' object has no attribute 'ensure_seed_data'`;
+  assert.ok(text.length>4_000);assert.match(failureEvidence(redactText(text)),/main\.py", line 12[\s\S]*no attribute 'ensure_seed_data'$/);
+  assert.equal(redactText('api_key=abc123 AIza'+'x'.repeat(30)),'api_key=[redacted] [redacted]');
+});
+
+test('a repair receives whole files, and a change that breaks the source is refused before it is saved',()=>approved(async(store,buildId)=>{
+  const path='backend/app/services/application_service.py',requests:Array<{prompt:string;whole:boolean;paths:string[]}>=[];let longest=0;
+  const provider=fake({
+    async edit(_input:MasterSpecification,request:{prompt:string;files:GeneratedFile[];context:{snippets:Array<{path:string;content:string}>}}):Promise<EditPatch>{
+      const file=request.files.find(item=>item.path===path)!,sent=request.context.snippets.find(item=>item.path===path)?.content;
+      requests.push({prompt:request.prompt,whole:sent===file.content,paths:request.context.snippets.map(item=>item.path)});longest=Math.max(longest,file.content.length);
+      const before='REPAIR_MARK = 0',after=requests.length===1?'REPAIR_MARK = 1\n    lateCount=1,':'REPAIR_MARK = 1';
+      return {status:'edited',message:'fixture',edits:[{path,before,after}]};
+    }});
+  const generate=provider.generate!.bind(provider);
+  provider.generate=async(...input:Parameters<typeof generate>)=>(await generate(...input)).map(file=>file.path===path?{...file,content:`${file.content.trimEnd()}\n${Array.from({length:500},(_,index)=>`# filler line ${index} of a long file`).join('\n')}\nREPAIR_MARK = 0\n`}:file);
+  const workflow=new BuildWorkflow(store,0,provider);const checked:string[]=[];
+  workflow.workspace.setCompiler(async files=>{const content=files.find(file=>file.path===path)!.content;checked.push(content);return {id:'verify',name:'Isolated frontend and backend verification',status:content.includes('REPAIR_MARK = 1')?'passed':'failed',evidence:`Traceback (most recent call last):\n  File "/app/${path}", line 400, in run\nValueError: mark`};});
+  await workflow.confirm(buildId);const view=await wait(workflow,buildId,['completed','failed']);
+  assert.equal(view.status,'completed',view.error?.message);assert.ok(longest>12_000);assert.equal(requests.length,2);
+  assert.ok(requests.every(request=>request.whole),'the file is never cut');assert.ok(requests[0].paths.includes('backend/app/main.py'),'its neighbours are sent too');
+  assert.match(requests[1].prompt,/would break the source: .*invalid Python syntax/);
+  assert.ok(checked.every(content=>!content.includes('lateCount')),'the broken version never reaches the files or the check');
 }));

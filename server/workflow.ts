@@ -37,9 +37,10 @@ import type { StitchDesigner } from "./providers/stitch-design.ts";
 import { importStitchZip } from "./providers/stitch-zip.ts";
 import { emptyUsage, withUsage, type UsageTotals } from "./providers/usage.ts";
 import { actionFor, classifyApiError } from "./providers/errors.ts";
+import { selectEditContext } from "./generation/edit-context.ts";
 import { applyEditPatch } from "./generation/project-edit.ts";
 import { failureSummary } from "./generation/failure-evidence.ts";
-import { affectedPaths, repairPrompt } from "./generation/repair-loop.ts";
+import { affectedPaths, newSourceIssues, repairPrompt, repairSourcePaths } from "./generation/repair-loop.ts";
 
 /** How often a build continues by itself after one file stayed unusable. Only that file is requested again. */
 const MAX_AUTOMATIC_CONTINUATIONS = 1;
@@ -1070,14 +1071,17 @@ export class BuildWorkflow {
     const record = async (status: RepairAttempt["status"], message: string, modifiedFiles: string[] = []) => {
       await this.store.mutate((database) => {
         const build = database.builds[buildId];
-        (build.repairs ??= []).push({ attempt, check: failed.name, evidence: failed.evidence.slice(0, 1_600), modifiedFiles, status, message: message.slice(0, 500), at: now() });
+        (build.repairs ??= []).push({ attempt, check: failed.name, evidence: failed.evidence.slice(0, 1_600), modifiedFiles, status, message: message.slice(0, 800), at: now() });
       });
     };
     try {
-      const context = await this.workspace.graphify.context(specification.projectId, `repair-${buildId}-${attempt}`, files, `${prompt}\n${paths.join(" ")}`).catch(() => ({ status: 'warning' as const, paths, snippets: files.filter((file) => paths.includes(file.path)).map((file) => ({ path: file.path, content: file.content.slice(0, 6_000) })), characters: 0 }));
+      // Whole files: an editor that sees half a file writes the other half again.
+      const context = { status: "ready" as const, ...selectEditContext(files, paths.length ? repairSourcePaths(paths, files).join(" ") : prompt) };
       const patch = await this.metered(buildId, () => provider.edit!(specification, { prompt, files, context }));
       const candidate = applyEditPatch(files, patch, specification.requirements.map((requirement) => requirement.id));
       enforceImplementationTask(implementationTask, candidate.files);
+      const broken = await newSourceIssues(files, candidate.files, candidate.modifiedFiles);
+      if (broken.length) throw new ApiError(422, "EDIT_BREAKS_SOURCE", `The change was refused because it would break the source: ${broken.slice(0, 3).join("; ").slice(0, 400)}. No file changed.`);
       await this.store.mutate((database) => { database.files[buildId] = candidate.files; database.builds[buildId].filePaths = candidate.files.map((file) => file.path); });
       await record("repaired", `Changed ${candidate.modifiedFiles.join(", ")}; re-running validation.`, candidate.modifiedFiles);
       return candidate;
@@ -1086,7 +1090,7 @@ export class BuildWorkflow {
       if (error instanceof ApiError && error.code === "GENERATION_BUDGET_EXCEEDED") { await record("failed", error.message); throw error; }
       const remaining = maxAttempts - attempt;
       const asksForMore = error instanceof ApiError && error.code === "EDIT_NEEDS_CONTEXT" && affectedPaths(error.message, files).some((path) => !paths.includes(path));
-      if (remaining && error instanceof ApiError && (asksForMore || ["EDIT_STALE_PATCH", "EDIT_INVALID_PATCH"].includes(error.code))) {
+      if (remaining && error instanceof ApiError && (asksForMore || ["EDIT_STALE_PATCH", "EDIT_INVALID_PATCH", "EDIT_BREAKS_SOURCE"].includes(error.code))) {
         await record("no_change", `${error.message} The next attempt is told why.`);
         return error.message;
       }
