@@ -45,6 +45,19 @@ test("the schema stage accepts that schema on the first request instead of payin
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test("a corrected schema is reported as progress, with the reason", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schema-progress-"));
+  try {
+    const spec = { projectId: "project_y", productName: "Items", prompt: "items", requirements: [{ id: "REQ-001", title: "t", description: "d", acceptanceCriteria: [], priority: "P0" }], architecture: { backend: {} } } as unknown as MasterSpecification;
+    const reported: string[] = []; let requests = 0;
+    const wrong = schemaWithStatusOnlyStep(); (wrong as unknown as { version: string }).version = "7";
+    await generateSchemaStage(spec, async (_prompt, path) => ({ files: [{ path, content: JSON.stringify(requests++ ? schemaWithStatusOnlyStep() : wrong), requirementIds: ["REQ-001"] }] }), new GenerationEvidence(dir), async (text) => { reported.push(text); });
+    assert.equal(requests, 2);
+    assert.equal(reported.length, 1);
+    assert.match(reported[0], /^Repairing shared\/application-schema\.json only \(.+\)\.$/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 /** Same shape as the live rebuild: a parameter route beside a literal one, and two workflows. */
 function taskSchema() {
   return {

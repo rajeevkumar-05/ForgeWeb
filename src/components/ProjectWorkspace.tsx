@@ -267,7 +267,7 @@ export default function ProjectWorkspace({ projectId, initialFilePaths, validati
                 key={`${previewSrc}:${liveUrl}`}
                 title={`${workspace?.project.name ?? "Generated project"} preview`}
                 src={liveUrl || previewSrc || "about:blank"}
-                sandbox={liveUrl?'allow-scripts allow-forms allow-same-origin':'allow-scripts allow-forms'}
+                sandbox={liveUrl?'allow-scripts allow-forms allow-modals allow-same-origin':'allow-scripts allow-forms allow-modals'}
                 style={{ width: viewportWidths[mode] }}
               />
             </div>

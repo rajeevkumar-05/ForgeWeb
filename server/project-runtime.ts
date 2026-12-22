@@ -6,6 +6,7 @@ import {ApiError,digest,safePath,id} from './lib.ts';
 import type {GeneratedFile,ValidationCheck} from './domain.ts';
 import {sourceValidation,versionSourceHash} from './version-validation.ts';
 import {backendVerification} from './generation/backend-verification.ts';
+import {EVIDENCE_LIMIT,failureEvidence} from './generation/failure-evidence.ts';
 import {schemaWorkflowVerification} from './generation/schema-workflow-verification.ts';
 import type {ProjectWorkspaceService} from './project-workspace.ts';
 import { crudSourceCheck, openCrud } from './crud/application.ts';
@@ -60,7 +61,7 @@ export class ProjectRuntime {
   private partialBusy=new Set<string>();
   constructor(workspace:ProjectWorkspaceService,dataDirectory:string,environment:Record<string,string|undefined>=process.env){this.workspace=workspace;this.dataDirectory=dataDirectory;this.environment=environment;workspace.setCompiler?.(files=>this.compile(files),()=>this.assertValidatorReady());}
   private async docker(args:string[],timeout=30_000):Promise<string>{
-    return new Promise((resolveResult,reject)=>execFile('docker',args,{windowsHide:true,timeout,maxBuffer:512*1024},(error,stdout,stderr)=>error?reject(new ApiError(503,error.killed||error.code===124?'RUNTIME_TIMEOUT':args[0]==='run'&&error.code===125?'RUNTIME_NOT_STARTED':'RUNTIME_DOCKER_FAILED',`Docker ${args[0]} failed or timed out. ${String(redactStorage(stderr+'\n'+stdout)).slice(0,1500)}`)):resolveResult((stdout+(args[0]==='logs'?stderr:'')).trim())));
+    return new Promise((resolveResult,reject)=>execFile('docker',args,{windowsHide:true,timeout,maxBuffer:512*1024},(error,stdout,stderr)=>error?reject(new ApiError(503,error.killed||error.code===124?'RUNTIME_TIMEOUT':args[0]==='run'&&error.code===125?'RUNTIME_NOT_STARTED':'RUNTIME_DOCKER_FAILED',`Docker ${args[0]} failed or timed out. ${failureEvidence(String(redactStorage(stderr+'\n'+stdout)))}`)):resolveResult((stdout+(args[0]==='logs'?stderr:'')).trim())));
   }
   /**
    * Runs one isolated check. A timeout usually means a busy or cold machine, so it is
@@ -162,7 +163,7 @@ export class ProjectRuntime {
         if(!result.includes('FORGEWEB_BACKEND_EVIDENCE'))throw new Error('Backend verifier returned no execution evidence.');
         check.status='passed';check.evidence='React compiled. Backend tests executed against disposable SQLite, plus business GET readiness probes. '+result.slice(-1600)+(canonical?' Independent canonical workflow evidence: '+independent.slice(-1400):' Legacy application: schema-first workflow coverage is not established.');
       }
-    }catch(error){if(error instanceof ApiError&&error.code==='VALIDATOR_UNAVAILABLE')throw error;check.evidence=String(redactStorage(error instanceof Error?error.message:'Isolated compilation failed')).slice(0,1500);}
+    }catch(error){if(error instanceof ApiError&&error.code==='VALIDATOR_UNAVAILABLE')throw error;check.evidence=failureEvidence(String(redactStorage(error instanceof Error?error.message:'Isolated compilation failed')),EVIDENCE_LIMIT+100);}
     finally{await this.docker(['rm','-f',name]).catch(()=>{});if(!output){await this.docker(['rm','-f',name+'-backend']).catch(()=>{});await this.docker(['rm','-f',name+'-independent']).catch(()=>{});}if(root)await rm(root,{recursive:true,force:true}).catch(()=>{});}
     return check;
   }

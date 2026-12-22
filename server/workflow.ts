@@ -38,6 +38,7 @@ import { importStitchZip } from "./providers/stitch-zip.ts";
 import { emptyUsage, withUsage, type UsageTotals } from "./providers/usage.ts";
 import { actionFor, classifyApiError } from "./providers/errors.ts";
 import { applyEditPatch } from "./generation/project-edit.ts";
+import { failureSummary } from "./generation/failure-evidence.ts";
 import { affectedPaths, repairPrompt } from "./generation/repair-loop.ts";
 
 /** How often a build continues by itself after one file stayed unusable. Only that file is requested again. */
@@ -1006,7 +1007,8 @@ export class BuildWorkflow {
       }
       if(checks.some(check => check.status === 'failed')){
         await this.store.mutate(database=>{database.builds[buildId].validationChecks=checks;});
-        throw new ApiError(422,'FULL_STACK_VERIFICATION_FAILED',checks.find(check => check.status === 'failed')!.evidence);
+        const stopped = checks.find(check => check.status === 'failed')!;
+        throw new ApiError(422,'FULL_STACK_VERIFICATION_FAILED',failureSummary(stopped.name,stopped.evidence));
       }
       await this.store.mutate((database) => {
         database.builds[buildId].validationChecks = checks;
@@ -1062,12 +1064,13 @@ export class BuildWorkflow {
   /** One targeted repair attempt. Returns the repaired files, why the change did not fit, or undefined when nothing safe changed. */
   private async repairOnce(buildId: string, specification: MasterSpecification, files: GeneratedFile[], failed: ValidationCheck, attempt: number, maxAttempts: number, implementationTask: AgentTask, unfixed?: string[], unusable?: string): Promise<{ files: GeneratedFile[]; modifiedFiles: string[] } | string | undefined> {
     const provider = this.generationProvider!;
-    const paths = affectedPaths(failed.evidence, files);
+    // Includes the files the editor asked for in the previous attempt.
+    const paths = affectedPaths([failed.evidence, unusable ?? ""].join("\n"), files);
     const prompt = repairPrompt(failed, paths, attempt, maxAttempts, unfixed, unusable);
     const record = async (status: RepairAttempt["status"], message: string, modifiedFiles: string[] = []) => {
       await this.store.mutate((database) => {
         const build = database.builds[buildId];
-        (build.repairs ??= []).push({ attempt, check: failed.name, evidence: failed.evidence.slice(0, 1_500), modifiedFiles, status, message: message.slice(0, 500), at: now() });
+        (build.repairs ??= []).push({ attempt, check: failed.name, evidence: failed.evidence.slice(0, 1_600), modifiedFiles, status, message: message.slice(0, 500), at: now() });
       });
     };
     try {
@@ -1082,7 +1085,8 @@ export class BuildWorkflow {
       // A spent budget stops repairs immediately; any other failure leaves the files unchanged and ends the repair loop.
       if (error instanceof ApiError && error.code === "GENERATION_BUDGET_EXCEEDED") { await record("failed", error.message); throw error; }
       const remaining = maxAttempts - attempt;
-      if (remaining && error instanceof ApiError && ["EDIT_STALE_PATCH", "EDIT_INVALID_PATCH"].includes(error.code)) {
+      const asksForMore = error instanceof ApiError && error.code === "EDIT_NEEDS_CONTEXT" && affectedPaths(error.message, files).some((path) => !paths.includes(path));
+      if (remaining && error instanceof ApiError && (asksForMore || ["EDIT_STALE_PATCH", "EDIT_INVALID_PATCH"].includes(error.code))) {
         await record("no_change", `${error.message} The next attempt is told why.`);
         return error.message;
       }

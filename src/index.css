@@ -377,6 +377,8 @@ button:disabled {
 }
 
 .hero-build-status {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: flex;
   min-height: 2.4rem;
   align-items: center;
@@ -387,6 +389,10 @@ button:disabled {
   padding: 0.8rem 0.35rem 0;
   color: rgba(255, 255, 255, 0.48);
   font-size: 0.68rem;
+}
+
+.hero-build-status-copy > span:last-child {
+  min-width: 0;
 }
 
 .hero-build-status-copy {

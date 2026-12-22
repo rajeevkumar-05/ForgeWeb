@@ -60,7 +60,7 @@ function inlinePathValues(step:Record<string,unknown>):boolean{
  step.path=step.path.replace(placeholder,(_match,name:string)=>String(given[name]));delete step[names[0]];return true;
 }
 const MAX_SCHEMA_REPAIRS=2;
-export async function generateSchemaStage(spec:MasterSpecification,request:(prompt:string,path:string,budget:number)=>Promise<{files:File[]}>,evidence:GenerationEvidence):Promise<File[]>{
+export async function generateSchemaStage(spec:MasterSpecification,request:(prompt:string,path:string,budget:number)=>Promise<{files:File[]}>,evidence:GenerationEvidence,progress?:(text:string)=>Promise<void>):Promise<File[]>{
  const path='shared/application-schema.json',requirements=spec.requirements.map(value=>value.id);
  const approvedRoutes=spec.architecture.backend.routes?.filter(route=>!/^GET\s+\/health\s*$/i.test(route));
  const input={projectId:spec.projectId,product:spec.productName,prompt:spec.prompt,requirements:spec.requirements,routes:approvedRoutes??[]};
@@ -87,6 +87,7 @@ export async function generateSchemaStage(spec:MasterSpecification,request:(prom
    if(!issue)break;
    await evidence.record({event:'application_schema_rejected',attempt:repair+1,reason:issue,rejectedFile:file}).catch(()=>undefined);
    if(repair===MAX_SCHEMA_REPAIRS)throw new ApiError(422,'APPLICATION_SCHEMA_INVALID',`${issue} (after ${repair} corrected attempts). No implementation was requested.`);
+   await progress?.(`Repairing ${path} only (${issue.slice(0,160)}).`);
    file=accept(await request(`${prompt}\n\nTHE PREVIOUS SCHEMA WAS REJECTED: ${issue} Write each step's path as the finished path with the captured variable inside it, for example "/api/items/{{id}}" for the route /api/items/{id}; never add a separate key for path values. A literal ID is allowed only in a step that expects an error status. Return the complete corrected schema.`,path,6000));
   }
   await evidence.cacheFile(key,file);if(!await evidence.cachedFile(key))throw new ApiError(503,'FRONTEND_CHECKPOINT_FAILED','The canonical schema could not be safely saved. No code generation was started.');

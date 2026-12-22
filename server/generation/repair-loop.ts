@@ -28,6 +28,10 @@ export function affectedPaths(evidence: string, files: GeneratedFile[]): string[
   if (!found.size && /canonical binding|Response model disagrees|Request model disagrees/i.test(normalized)) {
     for (const path of ["backend/app/schemas/contracts.py", "backend/app/api/routes.py"]) if (known.has(path)) found.add(path);
   }
+  // An error raised inside a library names no generated file. The backend's own code causes it.
+  if (!found.size && /Traceback \(most recent call last\)|^E {2,}\S/m.test(normalized)) {
+    for (const path of ["backend/app/services/application_service.py", "backend/app/api/routes.py", "backend/app/models/domain.py", "backend/app/main.py"]) if (known.has(path)) found.add(path);
+  }
   return [...found].slice(0, 8);
 }
 

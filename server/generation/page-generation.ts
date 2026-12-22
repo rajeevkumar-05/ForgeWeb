@@ -150,7 +150,7 @@ export type FrontendRun={
 };
 export async function generateFrontendPages(spec:MasterSpecification,request:Request,evidence:GenerationEvidence,progress?:(text:string)=>Promise<void>,checkpoint?:(files:File[])=>Promise<void>,run:FrontendRun={}):Promise<{files:File[]}>{
  const pages=frontendPagePaths(spec),paths=frontendFilePaths(spec),stop=run.stop??new StopSignal();
- const shared:File[]=await generateSchemaStage(spec,request,evidence),requirements=new Set(spec.requirements.map(r=>r.id));
+ const shared:File[]=await generateSchemaStage(spec,request,evidence,progress),requirements=new Set(spec.requirements.map(r=>r.id));
  const accepted=new Map<string,File>(shared.map(file=>[file.path,file])),styles=deferred<string>();
  await checkpoint?.([...accepted.values()]);
  run.contractReady?.('schema',shared);

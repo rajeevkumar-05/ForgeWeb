@@ -6,6 +6,8 @@ import {join} from 'node:path';
 import type {GeneratedFile,MasterSpecification} from '../domain.ts';
 import {ApiError} from '../lib.ts';
 import type {EditPatch} from '../generation/project-edit.ts';
+import {failureEvidence,failureSummary} from '../generation/failure-evidence.ts';
+import {affectedPaths} from '../generation/repair-loop.ts';
 import {classifyHttpFailure} from '../providers/errors.ts';
 import {GeminiGenerationProvider,createGenerationProviderFromEnv,type ApplicationGenerationProvider} from '../providers/generation-provider.ts';
 import {DEFAULT_FALLBACK_MODEL,geminiModelConfiguration} from '../providers/model-registry.ts';
@@ -117,4 +119,34 @@ test('a repair that does not fit the file is asked for again with the reason',()
   assert.equal(view.status,'completed',view.error?.message);assert.equal(prompts.length,2);
   assert.match(prompts[1],/The previous repair could not be applied: .*Copy every `before` text exactly/);assert.doesNotMatch(prompts[0],/could not be applied/);
   assert.deepEqual(view.repairs?.map(repair=>repair.status),['no_change','repaired']);
+}));
+
+test('a failed backend check keeps the cause and the application files, not the library calls above them',()=>{
+  const library=Array.from({length:40},(_,index)=>`  File "/deps/starlette/middleware/layer_${index}.py", line ${index}, in __call__\n    await self.app(scope, receive, send)\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^`).join('\n');
+  const text=`Docker run failed or timed out. Traceback (most recent call last):\n${library}\n  File "/app/backend/app/services/application_service.py", line 146, in create_task\n    return TaskResponse(\n  File "/deps/pydantic/main.py", line 253, in __init__\n    validated_self = validate(data)\npydantic_core._pydantic_core.ValidationError: 1 validation error for TaskResponse\ncreated_at\n  Input should be a valid string`;
+  const kept=failureEvidence(text);
+  assert.ok(text.length>4_000&&kept.length<600);assert.match(kept,/^Docker run failed or timed out\. Traceback[\s\S]*application_service\.py", line 146[\s\S]*created_at\n  Input should be a valid string$/);assert.doesNotMatch(kept,/\/deps\//);
+  const files=['backend/app/services/application_service.py','backend/app/api/routes.py','backend/app/main.py','frontend/src/App.tsx'].map(path=>({path,content:'x',digest:'',requirementIds:[]})) as GeneratedFile[];
+  assert.deepEqual(affectedPaths(kept,files),['backend/app/services/application_service.py']);
+  const sentence=failureSummary('Isolated check',kept);
+  assert.equal(sentence,'Isolated check failed in backend/app/services/application_service.py, line 146: pydantic_core._pydantic_core.ValidationError: 1 validation error for TaskResponse created_at Input should be a valid string','the page shows one readable sentence');
+  assert.equal(failureSummary('Isolated check','frontend/src/App.tsx(3,4): error TS2304'),'frontend/src/App.tsx(3,4): error TS2304');
+  const outside=failureEvidence(`Traceback (most recent call last):\n${library}\nRuntimeError: no application frame`);
+  assert.deepEqual(affectedPaths(outside,files),['backend/app/services/application_service.py','backend/app/api/routes.py','backend/app/main.py'],'the backend files are sent even when none is named');
+  const pytest=failureEvidence(`____ test_create ____\n${'    setup line\n'.repeat(300)}>       assert response.status_code == 201\nE       assert 500 == 201\n/app/backend/tests/test_api.py:12: AssertionError\nFAILED tests/test_api.py::test_create - assert 500 == 201`);
+  assert.match(pytest,/E {7}assert 500 == 201[\s\S]*FAILED tests\/test_api\.py/);assert.doesNotMatch(pytest,/setup line/);
+  assert.equal(failureEvidence(`frontend/src/App.tsx(3,4): error TS2304\n${'x'.repeat(3_000)}`).length,1_500,'compiler output keeps its beginning');
+});
+
+test('files the editor asks for are sent with its next attempt',()=>approved(async(store,buildId)=>{
+  const prompts:string[]=[];
+  const provider=fake({async edit(_input:MasterSpecification,request:{prompt:string;files:GeneratedFile[]}):Promise<EditPatch>{
+    prompts.push(request.prompt);if(prompts.length===1)return {status:'needs_context',message:'Please supply backend/app/main.py.',edits:[]};
+    const before=request.files.find(file=>file.path==='frontend/preview.html')!.content;return {status:'edited',message:'fixture',edits:[{path:'frontend/preview.html',before,after:`${before}<!-- repaired -->`}]};
+  }});
+  const workflow=new BuildWorkflow(store,0,provider);
+  workflow.workspace.setCompiler(async files=>({id:'verify',name:'Isolated frontend and backend verification',status:files.find(file=>file.path==='frontend/preview.html')!.content.includes('repaired')?'passed':'failed',evidence:'frontend/preview.html: wrong health answer'}));
+  await workflow.confirm(buildId);const view=await wait(workflow,buildId,['completed','failed']);
+  assert.equal(view.status,'completed',view.error?.message);assert.equal(prompts.length,2);
+  assert.match(prompts[1],/Affected files[^\n]*backend\/app\/main\.py/);assert.doesNotMatch(prompts[0],/Affected files[^\n]*main\.py/);
 }));
