@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildCodeMap } from '../project-code-map.ts';
 import { digest } from '../lib.ts';
-import { LAYERS, LAYOUT, layerBands, downstreamChains, indexCodeMap, layerCounts, layoutFiles, layoutSymbols, nodeDetails, symbolView, visibleGraph, type CodeMap, type CodeMapLayer, type CodeMapLinkKind } from '../../src/lib/code-map.ts';
+import { COLUMNS, LAYERS, LAYOUT, columnHeadings, columnOf, displayName, layerBands, lineSides, downstreamChains, indexCodeMap, layerCounts, layoutFiles, layoutSymbols, nodeDetails, symbolView, tracePath, unlinkedFiles, visibleGraph, type CodeMap, type CodeMapLayer, type CodeMapLinkKind } from '../../src/lib/code-map.ts';
+import { highlightLine, previewLines } from '../../src/lib/code-preview.ts';
 import { resolveSourceSelection, workspaceFileEntries, workspaceFileGroup } from '../../src/lib/workspace-file-entries.ts';
 import { WORKSPACE_TABS } from '../../src/lib/workspace-tabs.ts';
 
@@ -59,10 +60,9 @@ test('nodes and edges render from real relationships; layout is deterministic an
   assert.equal(new Set([...layout.values()].map(p => `${p.x},${p.y}`)).size, view.files.length, 'no overlapping nodes');
   assert.ok([...layout.values()].every(p => Number.isFinite(p.x) && Number.isFinite(p.y)));
   const at = (path: string) => layout.get(`file:${path}`)!;
-  // Layer bands top-to-bottom: frontend, shared, backend.
-  assert.ok(at('frontend/src/lib/api.ts').y < at('shared/api-contract.json').y);
-  assert.ok(at('shared/api-contract.json').y < at('backend/app/api/routes.py').y);
-  // Within a band, stages run left-to-right in request order.
+  // One left-to-right flow through the whole app: frontend, shared, backend.
+  assert.ok(at('frontend/src/lib/api.ts').x < at('shared/api-contract.json').x);
+  assert.ok(at('shared/api-contract.json').x < at('backend/app/api/routes.py').x);
   assert.ok(at('frontend/src/main.tsx').x < at('frontend/src/components/RecordList.tsx').x);
   assert.ok(at('frontend/src/components/RecordList.tsx').x < at('frontend/src/lib/api.ts').x);
   assert.ok(at('backend/app/api/routes.py').x < at('backend/app/services/record_service.py').x);
@@ -70,7 +70,9 @@ test('nodes and edges render from real relationships; layout is deterministic an
   const bands = layerBands(view.files, layout);
   assert.deepEqual(bands.map(b => b.layer), ['frontend', 'shared', 'backend']);
   for (const band of bands) for (const f of view.files.filter(f => f.layer === band.layer)) { const p = layout.get(f.id)!; assert.ok(p.x >= band.x && p.y >= band.y && p.x + LAYOUT.nodeWidth <= band.x + band.width && p.y + LAYOUT.nodeHeight <= band.y + band.height, 'band encloses its files'); }
-  for (let i = 1; i < bands.length; i++) assert.ok(bands[i - 1].y + bands[i - 1].height <= bands[i].y, 'bands do not overlap');
+  for (let i = 1; i < bands.length; i++) assert.ok(bands[i - 1].x + bands[i - 1].width <= bands[i].x, 'bands do not overlap');
+  assert.equal(new Set(bands.map(b => `${b.y}:${b.height}`)).size, 1, 'layers form one row');
+  assert.ok(at('frontend/src/main.tsx').y < at('frontend/src/App.tsx').y, 'main.tsx starts App.tsx');
   assert.deepEqual(layerCounts(map), { frontend: 6, backend: 4, shared: 1, other: 0 });
 });
 
@@ -145,4 +147,48 @@ test('symbol view shows a capped symbol subgraph for the selected file', () => {
   const layout = layoutSymbols(view.symbols, 'frontend/src/lib/api.ts');
   assert.equal(layout.get('sym:0')!.x, 0, 'focused file is the first column');
   assert.ok(layout.get('sym:10')!.x > 0);
+});
+
+test('column headings name each step, and every file has a column', () => {
+  const map = sampleMap(), layout = layoutFiles(map.files), headings = columnHeadings(map.files);
+  assert.deepEqual(headings.map(h => h.title), ['Start', 'Building blocks', 'Server calls', 'Shared rules', 'API', 'Logic', 'Data'], 'empty columns are left out');
+  for (const file of map.files) { const column = columnOf(file); assert.ok(COLUMNS.includes(column) && column.layer === file.layer); const heading = headings.find(h => h.id === column.id)!, x = layout.get(file.id)!.x; assert.ok(x >= heading.x && x + LAYOUT.nodeWidth <= heading.x + heading.width, file.path); }
+  const many = Array.from({ length: 30 }, (_, i) => ({ id: `file:p${i}`, path: `frontend/src/pages/P${i}.tsx`, name: `P${i}.tsx`, layer: 'frontend' as const, role: 'page' as const, symbols: 0, lines: 1 }));
+  const wrapped = layoutFiles(many);
+  assert.equal(new Set([...wrapped.values()].map(p => `${p.x},${p.y}`)).size, 30); assert.equal(new Set([...wrapped.values()].map(p => p.x)).size, 5, 'a tall column wraps');
+});
+
+test('tracing a screen follows the request to the file that stores data', () => {
+  const map = sampleMap(), index = indexCodeMap(map);
+  assert.deepEqual(tracePath(index, 'file:frontend/src/components/RecordList.tsx').map(id => index.files.get(id)!.role), ['component', 'api-client', 'route', 'service', 'repository']);
+  assert.deepEqual(tracePath(index, 'file:backend/app/repositories/record_repository.py'), []);
+});
+
+test('unconnected files are left out of the overview but search still finds them', () => {
+  const map = sampleMap(), index = indexCodeMap(map), hide = unlinkedFiles(map);
+  assert.deepEqual([...hide].sort(), ['file:frontend/src/components/Orphan.tsx', 'file:shared/api-contract.json']);
+  assert.equal(visibleGraph(map, index, { query: '', ...all, hide }).files.length, map.files.length - 2);
+  assert.deepEqual(visibleGraph(map, index, { query: 'orphan', ...all, hide }).files.map(f => f.name), ['Orphan.tsx']);
+  assert.equal(unlinkedFiles({ ...map, links: [] }).size, 0, 'a project without any links still shows its files');
+});
+
+test('names are readable and lines leave the side that faces the other card', () => {
+  assert.equal(displayName({ name: 'Page2_TaskListManagerView.tsx', role: 'page' }), 'Task List Manager');
+  assert.equal(displayName({ name: 'Page1_Page.tsx', role: 'page' }), 'Page'); assert.equal(displayName({ name: 'api.ts', role: 'api-client' }), 'api.ts');
+  const from = { x: 0, y: 0 };
+  assert.deepEqual(lineSides(from, { x: 400, y: 0 }), { source: 'right', target: 'left' }); assert.deepEqual(lineSides(from, { x: -400, y: 0 }), { source: 'left', target: 'right' });
+  assert.deepEqual(lineSides(from, { x: 0, y: 250 }), { source: 'bottom', target: 'top' }); assert.deepEqual(lineSides(from, { x: 0, y: -250 }), { source: 'top', target: 'bottom' });
+});
+
+test('card code skips imports, and highlighting never changes the text', () => {
+  const tsx = "import React, {\n  useState,\n} from 'react';\nimport './a.css';\n\n// note\nexport function Page() {\n\treturn <main>it's 5</main>;\n}\n";
+  assert.deepEqual(previewLines(tsx, 'frontend/src/pages/Page.tsx'), { start: 7, lines: ['export function Page() {', "  return <main>it's 5</main>;", '}'], total: 10 });
+  assert.equal(previewLines('from a import (\n    b,\n)\nimport c\n\nrouter = APIRouter()\n', 'backend/app/api/routes.py').lines[0], 'router = APIRouter()');
+  assert.equal(previewLines("import './a.css';\n", 'frontend/src/main.tsx').start, 1, 'a file of imports only shows its start');
+  assert.deepEqual(previewLines('', 'backend/app/__init__.py').lines, []);
+  for (const [line, path] of [["const a = `x${b}` / 2; // it's", 'a.ts'], ['@router.get("/x")  # it\'s', 'a.py'], ['url: "http://x" <b> \\ é 😀', 'a.html'], ["color: #fff; /* open", 'a.css'], ["it's an unclosed \"quote", 'a.md']]) assert.equal(highlightLine(line, path).map(token => token.text).join(''), line);
+  const kinds = (line: string, path: string) => Object.fromEntries(highlightLine(line, path).map(token => [token.text, token.kind]));
+  assert.equal(kinds('# note', 'a.py')['# note'], 'comment'); assert.equal(kinds('a = b // c', 'a.py')['// c'], undefined);
+  assert.equal(kinds('return load("x");', 'a.ts').load, 'call'); assert.equal(kinds('return load("x");', 'a.ts').return, 'keyword');
+  const started = performance.now(); highlightLine('"'.repeat(20_000) + '<'.repeat(20_000), 'a.tsx'); assert.ok(performance.now() - started < 1_000);
 });

@@ -21,7 +21,7 @@ Renders the interactive Visual Code Map canvas (zoom, pan, mini-map and controls
 - License text: <https://github.com/xyflow/xyflow/blob/main/LICENSE>
 - Bundled dependencies of React Flow: `@xyflow/system`, `zustand`, `classcat`, `react-compiler-runtime` (MIT); `d3-zoom`, `d3-drag`, `d3-selection`, `d3-transition`, `d3-interpolate`, `d3-color`, `d3-dispatch`, `d3-timer` (ISC, Copyright Mike Bostock); `d3-ease` (BSD-3-Clause, Copyright 2010-2026 Mike Bostock and Copyright 2001 Robert Penner). Their licence texts ship in each package's `LICENSE` file under `node_modules`.
 
-The Visual Code Map's node-and-edge exploration idea was informed by Code-Canvas (<https://github.com/Sayan-995/Code-Canvas>, MIT). No Code-Canvas source code is included.
+The Visual Code Map's idea of code cards on a canvas was informed by Code-Canvas (<https://github.com/Sayan-995/Code-Canvas>, MIT). No Code-Canvas source code is included.
 
 ## Motion
 

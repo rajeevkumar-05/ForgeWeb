@@ -33,53 +33,93 @@ export const ROLE_LABELS: Record<CodeMapRole, string> = {
 };
 
 /**
- * Layer bands top-to-bottom (Frontend, Shared, Backend, Other); inside a band, role stages run
- * left-to-right in request order: UI → API client, routes → services → data access.
+ * Columns run left to right in the order a user action travels through the app:
+ * screen → API client → shared contract → API route → logic → data.
  */
-const STAGES: Record<CodeMapLayer, CodeMapRole[][]> = {
-  frontend: [['entry', 'page'], ['component', 'hook', 'module', 'contract', 'config', 'style', 'test'], ['api-client']],
-  shared: [['contract', 'module', 'config', 'entry', 'test']],
-  backend: [['entry', 'route', 'security'], ['service', 'module', 'config'], ['repository', 'model', 'schema'], ['test']],
-  other: [[]],
-};
+export type MapColumn = { id: string; layer: CodeMapLayer; title: string; hint: string; roles: CodeMapRole[] };
+export const COLUMNS: MapColumn[] = [
+  { id: 'start', layer: 'frontend', title: 'Start', hint: 'Where the app opens', roles: ['entry'] },
+  { id: 'screens', layer: 'frontend', title: 'Screens', hint: 'Pages people see', roles: ['page'] },
+  { id: 'parts', layer: 'frontend', title: 'Building blocks', hint: 'Layout, styles and helpers', roles: ['component', 'hook', 'style', 'module', 'config', 'test'] },
+  { id: 'client', layer: 'frontend', title: 'Server calls', hint: 'Sends requests to the backend', roles: ['api-client', 'contract'] },
+  { id: 'shared', layer: 'shared', title: 'Shared rules', hint: 'What both sides agree on', roles: [] },
+  { id: 'routes', layer: 'backend', title: 'API', hint: 'Receives the requests', roles: ['entry', 'route', 'security'] },
+  { id: 'logic', layer: 'backend', title: 'Logic', hint: 'Decides what happens', roles: ['service', 'module', 'config'] },
+  { id: 'data', layer: 'backend', title: 'Data', hint: 'Shapes and stores records', roles: ['repository', 'model', 'schema', 'test'] },
+  { id: 'other', layer: 'other', title: 'Other', hint: 'Everything else', roles: [] },
+];
 const ROLE_SEQUENCE = Object.keys(ROLE_LABELS) as CodeMapRole[];
-const stageOf = (file: CodeMapFile) => { const index = STAGES[file.layer].findIndex(roles => roles.includes(file.role)); return index === -1 ? STAGES[file.layer].length - 1 : index; };
-
-export const LAYOUT = { columnWidth: 260, rowHeight: 92, maxRows: 8, bandGap: 90, nodeWidth: 220, nodeHeight: 64 } as const;
-export type LayerBand = { layer: CodeMapLayer; x: number; y: number; width: number; height: number };
-
-/** Deterministic layered layout. Same input → same coordinates; no layout library. */
-export function layoutFiles(files: CodeMapFile[]): Map<string, { x: number; y: number }> {
-  const result = new Map<string, { x: number; y: number }>();
-  let top = 0;
-  for (const layer of LAYERS) {
-    const members = files.filter(file => file.layer === layer);
-    if (!members.length) continue;
-    let x = 0, bandRows = 0;
-    STAGES[layer].forEach((_, stage) => {
-      const column = members.filter(file => stageOf(file) === stage)
-        .sort((a, b) => ROLE_SEQUENCE.indexOf(a.role) - ROLE_SEQUENCE.indexOf(b.role) || a.path.localeCompare(b.path));
-      if (!column.length) return;
-      // Tall stages wrap into extra columns so the band stays wide rather than very tall.
-      const rows = Math.min(LAYOUT.maxRows, Math.max(3, Math.ceil(Math.sqrt(column.length * 1.6))));
-      column.forEach((file, index) => result.set(file.id, { x: x + Math.floor(index / rows) * LAYOUT.columnWidth, y: top + (index % rows) * LAYOUT.rowHeight }));
-      x += Math.ceil(column.length / rows) * LAYOUT.columnWidth;
-      bandRows = Math.max(bandRows, Math.min(rows, column.length));
-    });
-    top += bandRows * LAYOUT.rowHeight + LAYOUT.bandGap;
-  }
-  return result;
+/** The column a file belongs to; a role its layer has no column for goes to that layer's last one. */
+export function columnOf(file: CodeMapFile): MapColumn {
+  const own = COLUMNS.filter(column => column.layer === file.layer);
+  return own.find(column => column.roles.includes(file.role)) ?? own[own.length - 1];
 }
 
-/** Background bands that visually group each layer around its laid-out files. */
+/** A readable title: "Page2_TaskListManagerView.tsx" is shown as "Task List Manager". Other files keep their name. */
+export function displayName(file: Pick<CodeMapFile, 'name' | 'role'>): string {
+  if (file.role !== 'page') return file.name;
+  const words = file.name.replace(/\.\w+$/, '').replace(/^Page\d+_/, '').replace(/[_-]+/g, ' ').replace(/([a-z\d])([A-Z])/g, '$1 $2').trim();
+  return words.replace(/ (?:Page|View|Screen)$/i, '') || file.name;
+}
+
+/** Sides of the two cards a line connects, so it never loops around a card. */
+export type LineSides = { source: 'left' | 'right' | 'top' | 'bottom'; target: 'left' | 'right' | 'top' | 'bottom' };
+export function lineSides(from: { x: number; y: number }, to: { x: number; y: number }): LineSides {
+  if (Math.abs(to.x - from.x) < LAYOUT.nodeWidth) return to.y >= from.y ? { source: 'bottom', target: 'top' } : { source: 'top', target: 'bottom' };
+  return to.x > from.x ? { source: 'right', target: 'left' } : { source: 'left', target: 'right' };
+}
+
+export const LAYOUT = { nodeWidth: 300, nodeHeight: 216, columnGap: 100, layerGap: 90, rowGap: 34, maxRows: 6 } as const;
+export type LayerBand = { layer: CodeMapLayer; x: number; y: number; width: number; height: number };
+export type ColumnHeading = { id: string; title: string; hint: string; layer: CodeMapLayer; x: number; y: number; width: number };
+
+/** main.tsx starts App.tsx, so it comes first. */
+const bootstraps = (file: CodeMapFile) => file.role === 'entry' && /^(main|index|start)\.[cm]?[jt]sx?$/.test(file.name);
+function arrange(files: CodeMapFile[]) {
+  const positions = new Map<string, { x: number; y: number }>(), headings: ColumnHeading[] = [];
+  const step = LAYOUT.nodeWidth + LAYOUT.columnGap, rowStep = LAYOUT.nodeHeight + LAYOUT.rowGap;
+  const groups = COLUMNS.map(column => ({ column, members: files.filter(file => columnOf(file) === column)
+    .sort((a, b) => ROLE_SEQUENCE.indexOf(a.role) - ROLE_SEQUENCE.indexOf(b.role) || Number(bootstraps(b)) - Number(bootstraps(a)) || a.path.localeCompare(b.path)) })).filter(group => group.members.length);
+  // Tall columns wrap into neighbours, so large projects grow wide as well as tall.
+  const rowsOf = (count: number) => Math.min(count, Math.max(LAYOUT.maxRows, Math.ceil(Math.sqrt(count))));
+  const tallest = Math.max(0, ...groups.map(group => rowsOf(group.members.length)));
+  let x = 0, layer: CodeMapLayer | undefined;
+  for (const { column, members } of groups) {
+    if (layer && layer !== column.layer) x += LAYOUT.layerGap;
+    layer = column.layer;
+    const rows = rowsOf(members.length), wraps = Math.ceil(members.length / rows);
+    // Short columns are centred, which keeps the lines between columns short.
+    const top = ((tallest - rows) * rowStep) / 2;
+    members.forEach((file, index) => positions.set(file.id, { x: x + Math.floor(index / rows) * step, y: top + (index % rows) * rowStep }));
+    headings.push({ id: column.id, title: column.title, hint: column.hint, layer: column.layer, x, y: 0, width: wraps * step - LAYOUT.columnGap });
+    x += wraps * step;
+  }
+  return { positions, headings };
+}
+
+/** Deterministic layout. Same input → same coordinates; no layout library. */
+export function layoutFiles(files: CodeMapFile[]): Map<string, { x: number; y: number }> { return arrange(files).positions; }
+/** One heading per column that has files, for the same layout. */
+export function columnHeadings(files: CodeMapFile[]): ColumnHeading[] { return arrange(files).headings; }
+
+/** Files no relationship touches (type stubs, package markers, tests). None when nothing at all is linked. */
+export function unlinkedFiles(map: CodeMap): Set<string> {
+  if (!map.links.length) return new Set();
+  const linked = new Set(map.links.flatMap(link => [link.source, link.target]));
+  return new Set(map.files.filter(file => !linked.has(file.id)).map(file => file.id));
+}
+
+/** Background areas that group each layer around its files, wherever they were moved. */
 export function layerBands(files: CodeMapFile[], positions: Map<string, { x: number; y: number }>): LayerBand[] {
-  const pad = 28;
+  const pad = 34, heading = 96;
+  const placed = files.flatMap(file => { const point = positions.get(file.id); return point ? [{ layer: file.layer, ...point }] : []; });
+  // All areas share one top and bottom, so they read as one row.
+  const top = Math.min(0, ...placed.map(p => p.y)) - pad - heading, bottom = Math.max(0, ...placed.map(p => p.y)) + LAYOUT.nodeHeight + pad;
   return LAYERS.flatMap(layer => {
-    const points = files.filter(file => file.layer === layer).map(file => positions.get(file.id)).filter((p): p is { x: number; y: number } => Boolean(p));
-    if (!points.length) return [];
-    const minX = Math.min(...points.map(p => p.x)), minY = Math.min(...points.map(p => p.y));
-    const maxX = Math.max(...points.map(p => p.x)) + LAYOUT.nodeWidth, maxY = Math.max(...points.map(p => p.y)) + LAYOUT.nodeHeight;
-    return [{ layer, x: minX - pad, y: minY - pad - 18, width: maxX - minX + pad * 2, height: maxY - minY + pad * 2 + 18 }];
+    const xs = placed.filter(p => p.layer === layer).map(p => p.x);
+    if (!xs.length) return [];
+    const left = Math.min(...xs) - pad;
+    return [{ layer, x: left, y: top, width: Math.max(...xs) + LAYOUT.nodeWidth + pad - left, height: bottom - top }];
   });
 }
 
@@ -103,7 +143,7 @@ export function indexCodeMap(map: CodeMap): CodeMapIndex {
   return { files, outgoing, incoming, symbolsByFile };
 }
 
-export type CodeMapFilter = { query: string; layers: ReadonlySet<CodeMapLayer>; kinds: ReadonlySet<CodeMapLinkKind>; focusId?: string; depth?: number; limit?: number; edgeLimit?: number };
+export type CodeMapFilter = { query: string; layers: ReadonlySet<CodeMapLayer>; kinds: ReadonlySet<CodeMapLinkKind>; focusId?: string; depth?: number; limit?: number; edgeLimit?: number; /** Left out of the overview; search and focus still find them. */ hide?: ReadonlySet<string> };
 export type VisibleGraph = { files: CodeMapFile[]; links: CodeMapLink[]; mode: 'all' | 'priority' | 'search' | 'focus'; hiddenFiles: number; hiddenLinks: number; matches: Set<string> };
 
 const ROLE_PRIORITY: Partial<Record<CodeMapRole, number>> = { entry: 6, route: 6, 'api-client': 6, service: 5, repository: 5, page: 4, model: 3, schema: 3, contract: 3, security: 3, component: 2 };
@@ -141,7 +181,8 @@ export function matchesQuery(file: CodeMapFile, query: string, symbols: CodeMapS
  */
 export function visibleGraph(map: CodeMap, index: CodeMapIndex, filter: CodeMapFilter): VisibleGraph {
   const limit = filter.limit ?? 60, edgeLimit = filter.edgeLimit ?? 600;
-  const base = map.files.filter(file => filter.layers.has(file.layer));
+  const exploring = Boolean(filter.focusId || filter.query.trim());
+  const base = map.files.filter(file => filter.layers.has(file.layer) && (exploring || !filter.hide?.has(file.id)));
   const baseIds = new Set(base.map(file => file.id));
   const links = map.links.filter(link => filter.kinds.has(link.kind) && baseIds.has(link.source) && baseIds.has(link.target));
   let chosen: Set<string>, mode: VisibleGraph['mode'];
@@ -194,6 +235,18 @@ export function downstreamChains(index: CodeMapIndex, start: string, maxDepth = 
     .sort((a, b) => crossesLayers(b) - crossesLayers(a) || b.length - a.length || a.join().localeCompare(b.join()))
     .slice(0, maxChains)
     .map(chain => chain.map(id => index.files.get(id)!));
+}
+
+/**
+ * The static path from a file through the layers, for example screen → API → logic → data
+ * store. It stops at the file that stores data when one is reachable. Not a runtime trace.
+ */
+export function tracePath(index: CodeMapIndex, start: string): string[] {
+  const chains = downstreamChains(index, start, 8, 200).map(chain => {
+    const store = chain.findIndex((file, position) => position > 0 && file.role === 'repository');
+    return { stored: store > 0, files: store > 0 ? chain.slice(0, store + 1) : chain };
+  });
+  return (chains.find(chain => chain.stored) ?? chains[0])?.files.map(file => file.id) ?? [];
 }
 
 export type SymbolView = { symbols: CodeMapSymbol[]; links: Array<{ source: string; target: string }>; truncated: boolean };

@@ -212,7 +212,7 @@ export default function ProjectWorkspace({ projectId, initialFilePaths, validati
       </div>
 
       {workspaceError && <div className="workspace-error"><strong>Project workspace unavailable.</strong><p>{workspaceError}</p><button type="button" onClick={() => void loadWorkspace()}><RefreshCw /> Retry workspace</button></div>}
-      {workspace?.graphify && <p className="workspace-muted" role="status">{workspace.graphify.status==='ready' ? `Graphify · ${workspace.graphify.nodes} symbols · ${workspace.graphify.edges} connections` : 'Graphify warning'} — {workspace.graphify.message}</p>}
+      {workspace?.graphify && tab !== "map" && <p className="workspace-muted" role="status">{workspace.graphify.status==='ready' ? `Graphify · ${workspace.graphify.nodes} symbols · ${workspace.graphify.edges} connections` : 'Graphify warning'} — {workspace.graphify.message}</p>}
 
       {tab === "files" && (
         <div className="workspace-files" role="tabpanel">
@@ -239,7 +239,7 @@ export default function ProjectWorkspace({ projectId, initialFilePaths, validati
       {tab === "map" && (
         <div className="workspace-code-map" role="tabpanel" aria-label="Visual Code Map">
           <Suspense fallback={<p className="workspace-muted" role="status"><LoaderCircle className="animate-spin" /> Loading Visual Code Map…</p>}>
-            <VisualCodeMap key={`${projectId}:${currentVersionId ?? "none"}`} projectId={projectId} versionId={currentVersionId} onOpenFile={openSourceFile} />
+            <VisualCodeMap key={`${projectId}:${currentVersionId ?? "none"}`} projectId={projectId} versionId={currentVersionId} files={workspace?.files ?? []} onOpenFile={openSourceFile} />
           </Suspense>
         </div>
       )}
