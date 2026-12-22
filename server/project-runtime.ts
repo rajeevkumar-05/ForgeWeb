@@ -45,6 +45,8 @@ export function redactStorage(value:unknown,depth=0):unknown{
   return value;
 }
 
+/** A live preview ends by itself after this time; its data is kept. */
+const PREVIEW_MINUTES=60,PREVIEW_SECONDS=String(PREVIEW_MINUTES*60);
 // Only reviewed Docker commands run on the host. Generated code runs in containers.
 export class ProjectRuntime {
   private crudSessions = new Map<string, { app: ReturnType<typeof openCrud>; status: RuntimeStatus }>();
@@ -58,20 +60,21 @@ export class ProjectRuntime {
   private partialBusy=new Set<string>();
   constructor(workspace:ProjectWorkspaceService,dataDirectory:string,environment:Record<string,string|undefined>=process.env){this.workspace=workspace;this.dataDirectory=dataDirectory;this.environment=environment;workspace.setCompiler?.(files=>this.compile(files),()=>this.assertValidatorReady());}
   private async docker(args:string[],timeout=30_000):Promise<string>{
-    return new Promise((resolveResult,reject)=>execFile('docker',args,{windowsHide:true,timeout,maxBuffer:512*1024},(error,stdout,stderr)=>error?reject(new ApiError(503,error.killed||error.code===124?'RUNTIME_TIMEOUT':'RUNTIME_DOCKER_FAILED',`Docker ${args[0]} failed or timed out. ${String(redactStorage(stderr+'\n'+stdout)).slice(0,1500)}`)):resolveResult((stdout+(args[0]==='logs'?stderr:'')).trim())));
+    return new Promise((resolveResult,reject)=>execFile('docker',args,{windowsHide:true,timeout,maxBuffer:512*1024},(error,stdout,stderr)=>error?reject(new ApiError(503,error.killed||error.code===124?'RUNTIME_TIMEOUT':args[0]==='run'&&error.code===125?'RUNTIME_NOT_STARTED':'RUNTIME_DOCKER_FAILED',`Docker ${args[0]} failed or timed out. ${String(redactStorage(stderr+'\n'+stdout)).slice(0,1500)}`)):resolveResult((stdout+(args[0]==='logs'?stderr:'')).trim())));
   }
   /**
    * Runs one isolated check. A timeout usually means a busy or cold machine, so it is
    * repeated once here, free of charge, with twice the time. Only a second timeout is
    * reported as a failure, in words that say so: an empty "Docker run failed" would be
-   * sent to the model as if the source were broken.
+   * sent to the model as if the source were broken. The same holds when Docker could not
+   * start the container at all: that is repeated, and never reported as a source error.
    */
   private async isolated(name:string,seconds:number,step:string,args:(seconds:number)=>string[]):Promise<string>{
-    const timedOut=(error:unknown)=>error instanceof ApiError&&error.code==='RUNTIME_TIMEOUT';
+    const timedOut=(error:unknown)=>error instanceof ApiError&&error.code==='RUNTIME_TIMEOUT',notStarted=(error:unknown)=>error instanceof ApiError&&error.code==='RUNTIME_NOT_STARTED';
     try{return await this.docker(args(seconds),(seconds+10)*1000);}
-    catch(error){if(!timedOut(error))throw error;await this.docker(['rm','-f',name]).catch(()=>{});}
+    catch(error){if(!timedOut(error)&&!notStarted(error))throw error;await this.docker(['rm','-f',name]).catch(()=>{});}
     try{return await this.docker(args(seconds*2),(seconds*2+10)*1000);}
-    catch(error){if(!timedOut(error))throw error;throw new Error(`${step} did not finish within ${seconds} seconds, nor within ${seconds*2} seconds on a second run. The generated code may wait for something that never happens or loop without end. ${(error as Error).message}`);}
+    catch(error){if(notStarted(error))throw new ApiError(503,'VALIDATOR_UNAVAILABLE',`Docker could not start ${step.toLowerCase()} twice. The generated files are saved; check Docker Desktop, then resume. ${(error as Error).message}`);if(!timedOut(error))throw error;throw new Error(`${step} did not finish within ${seconds} seconds, nor within ${seconds*2} seconds on a second run. The generated code may wait for something that never happens or loop without end. ${(error as Error).message}`);}
   }
   /** Throws before a paid request when Docker or a prepared dependency volume is unavailable. */
   private async assertValidatorReady():Promise<void>{
@@ -159,7 +162,7 @@ export class ProjectRuntime {
         if(!result.includes('FORGEWEB_BACKEND_EVIDENCE'))throw new Error('Backend verifier returned no execution evidence.');
         check.status='passed';check.evidence='React compiled. Backend tests executed against disposable SQLite, plus business GET readiness probes. '+result.slice(-1600)+(canonical?' Independent canonical workflow evidence: '+independent.slice(-1400):' Legacy application: schema-first workflow coverage is not established.');
       }
-    }catch(error){check.evidence=String(redactStorage(error instanceof Error?error.message:'Isolated compilation failed')).slice(0,1500);}
+    }catch(error){if(error instanceof ApiError&&error.code==='VALIDATOR_UNAVAILABLE')throw error;check.evidence=String(redactStorage(error instanceof Error?error.message:'Isolated compilation failed')).slice(0,1500);}
     finally{await this.docker(['rm','-f',name]).catch(()=>{});if(!output){await this.docker(['rm','-f',name+'-backend']).catch(()=>{});await this.docker(['rm','-f',name+'-independent']).catch(()=>{});}if(root)await rm(root,{recursive:true,force:true}).catch(()=>{});}
     return check;
   }
@@ -247,17 +250,17 @@ export class ProjectRuntime {
       const limits=['--read-only','--cap-drop','ALL','--security-opt','no-new-privileges','--memory','512m','--cpus','1','--pids-limit','128','--tmpfs','/tmp:rw,noexec,nosuid,size=128m'];
       const pythonVolume=this.environment.FORGEWEB_RUNTIME_PYTHON_VOLUME??'forgeweb-runtime-python-deps-v1';
       const nodeVolume=this.environment.FORGEWEB_RUNTIME_NODE_VOLUME??'forgeweb-runtime-node-deps-v1';
-      await this.docker(['run','-d','--name',session.backend,'--network',session.network,'--network-alias','backend',...limits,...await this.ownerEnvironment(projectId),'--mount',`type=bind,src=${root},dst=/app,readonly`,'--mount',`type=volume,src=${pythonVolume},dst=/deps,readonly`,'--mount',`type=volume,src=${session.volume},dst=/data`,'-e','PYTHONPATH=/deps:/app/backend','-e','PYTHONDONTWRITEBYTECODE=1','-e','APP_DATABASE_PATH=/data/application.sqlite3','-w','/app/backend','python:3.12-slim','timeout','900','python','-m','uvicorn','app.main:app','--host','0.0.0.0','--port','8000']);
-      await this.docker(['run','-d','--name',session.frontend,'--network',session.network,'--network-alias','frontend',...limits,'--mount',`type=bind,src=${root},dst=/app,readonly`,'--mount',`type=volume,src=${nodeVolume},dst=/app/node_modules,volume-subpath=node_modules,readonly`,'-e','VITE_API_URL=','-w','/app','node:22-bookworm-slim','timeout','900','sh','-c','node node_modules/typescript/bin/tsc --noEmit -p tsconfig.json && node node_modules/vite/bin/vite.js build --config /app/runner/vite.config.mjs --configLoader native && node node_modules/vite/bin/vite.js --config /app/runner/vite.config.mjs --configLoader native']);
+      await this.docker(['run','-d','--name',session.backend,'--network',session.network,'--network-alias','backend',...limits,...await this.ownerEnvironment(projectId),'--mount',`type=bind,src=${root},dst=/app,readonly`,'--mount',`type=volume,src=${pythonVolume},dst=/deps,readonly`,'--mount',`type=volume,src=${session.volume},dst=/data`,'-e','PYTHONPATH=/deps:/app/backend','-e','PYTHONDONTWRITEBYTECODE=1','-e','APP_DATABASE_PATH=/data/application.sqlite3','-w','/app/backend','python:3.12-slim','timeout',PREVIEW_SECONDS,'python','-m','uvicorn','app.main:app','--host','0.0.0.0','--port','8000']);
+      await this.docker(['run','-d','--name',session.frontend,'--network',session.network,'--network-alias','frontend',...limits,'--mount',`type=bind,src=${root},dst=/app,readonly`,'--mount',`type=volume,src=${nodeVolume},dst=/app/node_modules,volume-subpath=node_modules,readonly`,'-e','VITE_API_URL=','-w','/app','node:22-bookworm-slim','timeout',PREVIEW_SECONDS,'sh','-c','node node_modules/typescript/bin/tsc --noEmit -p tsconfig.json && node node_modules/vite/bin/vite.js build --config /app/runner/vite.config.mjs --configLoader native && node node_modules/vite/bin/vite.js --config /app/runner/vite.config.mjs --configLoader native']);
       // Only this fixed reverse proxy has a published port; generated code stays internal.
-      await this.docker(['create','--name',session.proxy,'--network','bridge',...limits,'--user','101:101','-p','127.0.0.1::8080','--mount',`type=bind,src=${runner},dst=/runner,readonly`,'--entrypoint','nginx','nginx:latest','-c','/runner/nginx.conf','-g','daemon off;']);
+      await this.docker(['create','--name',session.proxy,'--network','bridge',...limits,'--user','101:101','-p','127.0.0.1::8080','--mount',`type=bind,src=${runner},dst=/runner,readonly`,'--entrypoint','timeout','nginx:latest',PREVIEW_SECONDS,'nginx','-c','/runner/nginx.conf','-g','daemon off;']);
       await this.docker(['network','connect',session.network,session.proxy]);
       await this.docker(['start',session.proxy]);
       const port=await this.docker(['port',session.proxy,'8080/tcp']);
       if(!/^127\.0\.0\.1:\d+$/.test(port))throw new Error('Invalid preview port');
       session.status.url=`http://${port}`;
       for(let attempt=0;attempt<45;attempt++){
-        try{const [response,frontend]=await Promise.all([fetch(`${session.status.url}/health`,{signal:AbortSignal.timeout(1500)}),fetch(session.status.url,{signal:AbortSignal.timeout(1500)})]);if(response.ok&&frontend.ok&&(await response.json() as {status?:string}).status==='ok'){const current=this.workspace.get(projectId);if(current.currentVersion?.id!==workspace.currentVersion.id||versionSourceHash(current.files)!==sourceHash)throw new ApiError(409,'VERSION_CHANGED','Version changed during startup.');session.status.status='running';session.status.message='React compiled; live Vite and FastAPI health checks passed. Application workflows still require testing.';session.status.frontendHealthy=true;session.status.backendHealthy=true;session.timer=setTimeout(()=>void this.stop(projectId).catch(()=>{}),15*60_000);session.timer.unref();return {...session.status};}}catch(error){if(error instanceof ApiError)throw error;}
+        try{const [response,frontend]=await Promise.all([fetch(`${session.status.url}/health`,{signal:AbortSignal.timeout(1500)}),fetch(session.status.url,{signal:AbortSignal.timeout(1500)})]);if(response.ok&&frontend.ok&&(await response.json() as {status?:string}).status==='ok'){const current=this.workspace.get(projectId);if(current.currentVersion?.id!==workspace.currentVersion.id||versionSourceHash(current.files)!==sourceHash)throw new ApiError(409,'VERSION_CHANGED','Version changed during startup.');session.status.status='running';session.status.message='React compiled; live Vite and FastAPI health checks passed. Application workflows still require testing.';session.status.frontendHealthy=true;session.status.backendHealthy=true;session.timer=setTimeout(()=>void this.stop(projectId).catch(()=>{}),PREVIEW_MINUTES*60_000);session.timer.unref();return {...session.status};}}catch(error){if(error instanceof ApiError)throw error;}
         await new Promise(resolveWait=>setTimeout(resolveWait,500));
       }
       throw new ApiError(503,'RUNTIME_START_FAILED','React compilation or FastAPI startup did not pass within the startup deadline. No live-ready status was granted.');

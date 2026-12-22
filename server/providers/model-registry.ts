@@ -14,8 +14,10 @@ const MODEL_ID = /^[a-z0-9][a-z0-9.-]{1,79}$/;
 
 /** Files requested from Gemini at the same time. More than an app has independent files gains nothing. */
 export const DEFAULT_PARALLEL_REQUESTS = 12;
+/** Writes single files while the build's own model is limited or overloaded; stable, cheaper, with limits of its own. */
+export const DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 
-export function geminiModelConfiguration(environment: Record<string, string | undefined>): { model: string; models: TaskModels; timeoutMs: number; parallel: number } {
+export function geminiModelConfiguration(environment: Record<string, string | undefined>): { model: string; models: TaskModels; timeoutMs: number; parallel: number; fallbackModel?: string } {
   const model = validModel(environment.FORGEWEB_GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL, "FORGEWEB_GEMINI_MODEL");
   const models: TaskModels = {};
   for (const task of GENERATION_TASKS) {
@@ -27,7 +29,9 @@ export function geminiModelConfiguration(environment: Record<string, string | un
   const timeoutMs = Number.isFinite(seconds) && seconds >= 10 ? Math.min(seconds, 290) * 1000 : 180_000;
   const requests = Number(environment.FORGEWEB_PARALLEL_REQUESTS || DEFAULT_PARALLEL_REQUESTS);
   const parallel = Number.isInteger(requests) && requests >= 1 ? Math.min(requests, 24) : DEFAULT_PARALLEL_REQUESTS;
-  return { model, models, timeoutMs, parallel };
+  const fallback = environment.FORGEWEB_GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+  const fallbackModel = /^(?:none|off)$/i.test(fallback) || fallback === model ? undefined : validModel(fallback, "FORGEWEB_GEMINI_FALLBACK_MODEL");
+  return { model, models, timeoutMs, parallel, ...(fallbackModel ? { fallbackModel } : {}) };
 }
 
 function validModel(value: string, name: string): string {

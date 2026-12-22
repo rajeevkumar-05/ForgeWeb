@@ -18,7 +18,7 @@ await store.initialize();
 // or gateway setting) keeps the server up but refuses builds with a clear message,
 // instead of silently falling back to the built-in CRUD builder.
 const { provider, configurationError } = generationProviderOrError(process.env, { evidence: serverGenerationEvidence(process.env, dataDirectory) });
-const workflow = new BuildWorkflow(store, 180, provider, createStitchDesignerFromEnv(), false, { ...workflowOptionsFromEnv(process.env), configurationError });
+const workflow = new BuildWorkflow(store, 0, provider, createStitchDesignerFromEnv(), false, { ...workflowOptionsFromEnv(process.env), configurationError });
 const runtime=new ProjectRuntime(workflow.workspace,dataDirectory);
 const configuration = { ...describeConfiguration(process.env), ...(configurationError ? { error: configurationError } : {}) };
 const server = createForgeWebServer(workflow,undefined,runtime,configuration);

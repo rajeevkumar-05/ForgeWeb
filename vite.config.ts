@@ -30,7 +30,7 @@ function forgeWebDevApi(environment: Record<string, string>): Plugin {
         // Same rule as server/index.ts: an explicit AI mode without usable credentials
         // refuses builds instead of silently using the built-in CRUD builder.
         const {provider,configurationError}=generationProviderOrError(environment,{evidence:serverGenerationEvidence(environment,dataDirectory)});
-        const workflow=new BuildWorkflow(store,180,provider,createStitchDesignerFromEnv(environment),false,{...workflowOptionsFromEnv(environment),configurationError});
+        const workflow=new BuildWorkflow(store,0,provider,createStitchDesignerFromEnv(environment),false,{...workflowOptionsFromEnv(environment),configurationError});
         projectRuntime=new ProjectRuntime(workflow.workspace,resolve(environment.FORGEWEB_DATA_DIR??'.forgeweb-data'),environment);
         const configuration={...describeConfiguration(environment),...(configurationError?{error:configurationError}:{})};
         if(configurationError)console.error(`Configuration error: ${configurationError}`);

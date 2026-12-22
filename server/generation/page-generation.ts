@@ -36,6 +36,14 @@ export function frontendPagePaths(spec:MasterSpecification):string[]{
  if(!pages.length||pages.length>12)throw new ApiError(422,'FRONTEND_PAGE_LIMIT','Approve between one and twelve frontend pages before generation.');
  return pages.map((name,index)=>`frontend/src/pages/Page${index+1}_${pageComponentName(name)}.tsx`);
 }
+/** Drops requirement IDs that do not exist; the rest of the file's mapping is still right. */
+function withKnownRequirements(response:{files:File[]},requirements:Set<string>):{files:File[]}{
+ if(!Array.isArray(response.files))return response;
+ return {...response,files:response.files.map(file=>{
+  const known=Array.isArray(file?.requirementIds)?file.requirementIds.filter(id=>requirements.has(id)):[];
+  return known.length?{...file,requirementIds:[...new Set(known)]}:file;
+ })};
+}
 function valid(file:File,path:string,requirements:Set<string>):boolean{
  if(!file||file.path!==path||typeof file.content!=='string'||!file.content.trim()||file.content.length>180000||!Array.isArray(file.requirementIds)||!file.requirementIds.length||!file.requirementIds.every(id=>requirements.has(id)))return false;
  try{if(/\.tsx?$/.test(path))parse(file.content,{sourceType:'module',plugins:['typescript','jsx']});if(path==='package.json')JSON.parse(file.content);}catch{return false;}return true;
@@ -115,7 +123,7 @@ function unknownQueryIssues(file:File,known:File[]):string[]{
   return unknown.length?[`sends ${unknown.join(', ')} to ${route}, which api.ts does not; call the api.ts function and filter the rest in the browser`]:[];
  });
 }
-function rejectionReason(response:{files:File[]},path:string,requirements:Set<string>,known:File[],spec:MasterSpecification,pages:string[]):string|undefined{
+function rejectionReason(response:{files:File[]},path:string,requirements:Set<string>,known:File[],spec:MasterSpecification,pages:string[],ignoreLooks=false):string|undefined{
  if(!Array.isArray(response.files)||response.files.length!==1||response.files[0]?.path!==path)return `expected exactly one file at ${path}`;
  const file=response.files[0];
  if(!valid(file,path,requirements))return 'incomplete, unparseable or missing valid requirement IDs';
@@ -126,7 +134,7 @@ function rejectionReason(response:{files:File[]},path:string,requirements:Set<st
  if(path===VIEW_CONTRACT_PATH){const issues=viewContractIssues(file.content,spec.architecture.frontend.pages);return issues.length?issues.join('; '):undefined;}
  if(!/\.tsx?$/.test(path))return undefined;
  const issues=frontendSourceIssues([...known,file]).filter(issue=>issue.startsWith(`${path}:`));
- if(path.endsWith('.tsx'))issues.push(...undefinedClassIssues([{path:STYLES,content:VOCABULARY_STYLESHEET},file],path),...agreementIssues(file,pages),...unknownQueryIssues(file,known));
+ if(path.endsWith('.tsx'))issues.push(...(ignoreLooks?[]:undefinedClassIssues([{path:STYLES,content:VOCABULARY_STYLESHEET},file],path)),...agreementIssues(file,pages),...unknownQueryIssues(file,known));
  if(path===API)issues.push(...schemaClientIssues([...known,file]).filter(issue=>!issue.includes('.ts')));
  return issues.length?issues.join('; '):undefined;
 }
@@ -137,6 +145,8 @@ export type FrontendRun={
  /** Called once with the schema and its bindings, and once more when api.ts is accepted. */
  contractReady?:(stage:'schema'|'api',files:File[])=>void;
  track?:(path:string,state:'writing'|'ready')=>Promise<void>;
+ /** Accept a file whose only remaining fault after one correction is class names without a style. */
+ forgiveLooks?:boolean;
 };
 export async function generateFrontendPages(spec:MasterSpecification,request:Request,evidence:GenerationEvidence,progress?:(text:string)=>Promise<void>,checkpoint?:(files:File[])=>Promise<void>,run:FrontendRun={}):Promise<{files:File[]}>{
  const pages=frontendPagePaths(spec),paths=frontendFilePaths(spec),stop=run.stop??new StopSignal();
@@ -180,7 +190,7 @@ export async function generateFrontendPages(spec:MasterSpecification,request:Req
   const key='frontend-pages-v2:'+digest(JSON.stringify({project:spec.projectId,policy:FORGEWEB_MASTER_GENERATION_PROMPT,path,prompt}));
   // The saved copy is the model's own file; ForgeWeb's additions are repeated on every use.
   const finish=async(file:File|undefined):Promise<File|undefined>=>typeof file?.content!=='string'?file:path===STYLES?{...file,content:completeStylesheet(file.content)}:path===PREVIEW?{...file,content:inlinePreviewStyles(file.content,await stop.wait(styles.promise))}:file;
-  const reasonFor=async(response:{files:File[]})=>rejectionReason(Array.isArray(response.files)&&response.files.length===1?{files:[(await finish(response.files[0]))!]}:response,path,requirements,known,spec,pages);
+  const reasonFor=async(response:{files:File[]},ignoreLooks=false)=>rejectionReason(Array.isArray(response.files)&&response.files.length===1?{files:[(await finish(response.files[0]))!]}:response,path,requirements,known,spec,pages,ignoreLooks);
   const accept=async(file:File)=>{
    const finished=(await finish(file))!;accepted.set(path,finished);
    if(path===STYLES)styles.resolve(finished.content);
@@ -189,22 +199,25 @@ export async function generateFrontendPages(spec:MasterSpecification,request:Req
    await run.track?.(path,'ready');
   };
   const cached=await evidence.cachedFile(key);
-  if(cached&&!await reasonFor({files:[cached]})){await accept(cached);await progress?.(`Reusing checked frontend ${position+1}/${paths.length}: ${path}.`);return;}
+  if(cached&&!await reasonFor({files:[cached]},run.forgiveLooks)){await accept(cached);await progress?.(`Reusing checked frontend ${position+1}/${paths.length}: ${path}.`);return;}
   await evidence.record({event:'frontend_context_size',path,sourceCharacters:known.reduce((sum,file)=>sum+file.content.length,0),sentDependencyCharacters:dependencies.reduce((sum,file)=>sum+file.content.length,0)});
   await progress?.(`Generating frontend ${position+1}/${paths.length}: ${path}.`);
   await run.track?.(path,'writing');
-  let response=await request(prompt,path,budget);
+  const ask=async(text:string)=>withKnownRequirements(await request(text,path,budget),requirements);
+  let response=await ask(prompt);
   // Bounded retries of THIS file only, with the exact rejection reason and the rejected
   // source. Accepted files are never re-requested; the last rejection stops with a resumable error.
   for(let repair=0;;repair++){
-   const rejection=await reasonFor(response);
-   if(!rejection)break;
+   // One correction is spent on class names without a style. After it only the rules that decide
+   // whether the app works count: a few plain elements do not stop a build that is otherwise fine.
+   const strict=await reasonFor(response),rejection=strict&&run.forgiveLooks&&repair>0?await reasonFor(response,true):strict;
+   if(!rejection){if(strict)await evidence.record({event:'frontend_file_accepted_with_note',path,reason:strict}).catch(()=>undefined);break;}
    const rejected=response.files?.[0]?.path===path&&typeof response.files[0].content==='string'?response.files[0].content:undefined;
    await evidence.record({event:'frontend_file_rejected',path,attempt:repair+1,reason:rejection,source:rejected}).catch(()=>undefined);
    if(repair===MAX_FILE_REPAIRS)throw new ApiError(422,'MODEL_FRONTEND_FILE_INVALID',`${path} was rejected ${repair+1} times (${rejection.slice(0,300)}). Earlier checkpoints are retained; retry resumes here.`);
    if(stop.error!==undefined)throw stop.error;
    await progress?.(`Repairing ${path} only (${rejection.slice(0,160)}). Earlier files are kept.`);
-   response=await request(`${prompt}\n\nTHE PREVIOUS ${path} WAS REJECTED: ${rejection}. Return the complete corrected ${path} only, with every listed requirement ID it implements.${rejected&&rejected.length<=60_000?` Keep everything else in it. Previous source: ${JSON.stringify(rejected)}`:''}`,path,budget);
+   response=await ask(`${prompt}\n\nTHE PREVIOUS ${path} WAS REJECTED: ${rejection}. Return the complete corrected ${path} only, with every listed requirement ID it implements.${rejected&&rejected.length<=60_000?` Keep everything else in it. Previous source: ${JSON.stringify(rejected)}`:''}`);
   }
   const file=response.files[0];await evidence.cacheFile(key,file);
   const saved=await evidence.cachedFile(key);

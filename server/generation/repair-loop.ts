@@ -36,11 +36,12 @@ export function affectedPaths(evidence: string, files: GeneratedFile[]): string[
  * are named; the editor receives bounded source context for those files instead
  * of the whole application, and returns exact replacements.
  */
-export function repairPrompt(check: ValidationCheck, paths: string[], attempt: number, maxAttempts: number, unfixed?: string[]): string {
+export function repairPrompt(check: ValidationCheck, paths: string[], attempt: number, maxAttempts: number, unfixed?: string[], unusable?: string): string {
   return [
     `Repair the generated application so this failed validation passes (attempt ${attempt} of ${maxAttempts}).`,
     `Failed check: ${check.name}.`,
     ...(unfixed?.length ? [`The previous repair attempt changed ${unfixed.join(", ")}, but this check still fails with exactly the same evidence. Do not repeat that change; find the actual cause.`] : []),
+    ...(unusable ? [`The previous repair could not be applied: ${unusable} Copy every \`before\` text exactly from the current file, long enough to occur only once.`] : []),
     `Exact validator evidence:\n${check.evidence.slice(0, 3_000)}`,
     ...(/canonical binding|model disagrees/i.test(check.evidence) ? ["The API contract differs from shared/application-schema.json. Delete any class in contracts.py that duplicates a model in app.schemas.generated_contracts, import those models from app.schemas.generated_contracts instead, and use them for every request annotation and response_model."] : []),
     paths.length ? `Affected files (edit only these unless a direct import requires otherwise): ${paths.join(", ")}` : "The evidence names no file; make the smallest change in the files that cause this failure.",

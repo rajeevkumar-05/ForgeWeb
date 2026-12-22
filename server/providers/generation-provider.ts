@@ -25,7 +25,8 @@ import { assertWithinBudget, configureUsageLimits, outputTokenCap, recordModelCa
 import { canonicalModelRedefinitions } from "../generation/schema-binding-check.ts";
 import { backendContractIssues } from "../generation/route-contract-check.ts";
 import { DEFAULT_GEMINI_MODEL, geminiModelConfiguration, type GenerationTask, type TaskModels } from "./model-registry.ts";
-import { fetchWithRetry, networkFailureDetail, redactProviderDetail } from "./transport.ts";
+import { fetchWithRetry, networkFailureDetail, neverSent, redactProviderDetail } from "./transport.ts";
+import { isTemporary, MAX_SERVICE_WAIT_MS, ServicePauses } from "./patience.ts";
 import { backendImplementationPrompt, FORGEWEB_MASTER_GENERATION_PROMPT, frontendImplementationPrompt, planningPrompt } from "../generation/master-prompt.ts";
 
 export type ProviderPlan = {
@@ -84,7 +85,8 @@ export interface ApplicationGenerationProvider {
   readonly id: "gemini-python" | "groq-openrouter" | "openrouter" | "groq" | "google-gemini" | "freellmapi" | "openai" | "ollama";
   readonly mode: "ai" | "gemini";
   readonly model: string;
-  plan(prompt: string, fallback: MasterSpecification): Promise<ProviderPlan>;
+  /** `onProgress` reports pauses while a limited service is waited out. */
+  plan(prompt: string, fallback: MasterSpecification, onProgress?: (detail: string) => Promise<void>): Promise<ProviderPlan>;
   generate(specification: MasterSpecification, onProgress?: (detail: string) => Promise<void>, checkpoint?: (files: GeneratedFile[]) => Promise<void>): Promise<GeneratedFile[]>;
   edit?(specification:MasterSpecification,request:EditRequest):Promise<EditPatch>;
   /** Circuit state of every underlying provider; no network request is made. */
@@ -200,8 +202,11 @@ type BackendRun = {
   complete?: Promise<MasterSpecification>;
   track?: FrontendRun['track'];
 };
-/** A burst of parallel requests can meet a per-minute limit; a short pause named by Google is waited out. */
-const MAX_RATE_LIMIT_WAITS = 2, MAX_RATE_LIMIT_WAIT_MS = 30_000;
+/** Without `waitMs`, only a short pause named by Google is waited out, and only while requests run in parallel. */
+const MAX_BRIEF_WAITS = 2, MAX_BRIEF_WAIT_MS = 30_000;
+/** A request that may already have been billed is sent again at most this often. */
+const MAX_BILLED_REPEATS = 2;
+type Notify = (detail: string) => Promise<void>;
 export class GeminiGenerationProvider implements ApplicationGenerationProvider {
   async edit(specification:MasterSpecification,request:EditRequest):Promise<EditPatch>{
     const patch=await this.request<EditPatch>(editPrompt(specification,request),editSchema,4800,'edit');
@@ -218,9 +223,12 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
   private readonly timeoutMs: number;
   private readonly stagedGeneration: boolean;
   private readonly parallel: number;
+  /** How long a request waits for a limited or overloaded service; 0 reports the first failure. */
+  private readonly waitMs: number;
+  private readonly pauses: ServicePauses;
   readonly breaker = new CircuitBreaker();
 
-  constructor(apiKey: string, model = DEFAULT_GEMINI_MODEL, evidence?: GenerationEvidence, options: { models?: TaskModels; timeoutMs?: number; staged?: boolean; parallel?: number } = {}) {
+  constructor(apiKey: string, model = DEFAULT_GEMINI_MODEL, evidence?: GenerationEvidence, options: { models?: TaskModels; timeoutMs?: number; staged?: boolean; parallel?: number; waitMs?: number; fallbackModel?: string } = {}) {
     if (!apiKey.trim()) throw new Error("Gemini API key is required.");
     this.apiKey = apiKey;
     this.model = model;
@@ -229,14 +237,16 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     this.timeoutMs = options.timeoutMs ?? 180_000;
     this.stagedGeneration = options.staged ?? false;
     this.parallel = options.parallel ?? 1;
+    this.waitMs = options.waitMs ?? 0;
+    this.pauses = new ServicePauses(this.waitMs ? options.fallbackModel : undefined);
   }
 
   /** One model handles every task unless a per-task override is configured. */
   modelFor(task: GenerationTask): string { return this.models[task] ?? this.model; }
   health(): ProviderHealth[] { return [healthOf(this.id, this.model, this.breaker)]; }
 
-  async plan(prompt: string, fallback: MasterSpecification): Promise<ProviderPlan> {
-    return this.request<ProviderPlan>(planningPrompt(prompt, fallback), planSchema, 4_500, 'planning');
+  async plan(prompt: string, fallback: MasterSpecification, onProgress?: Notify): Promise<ProviderPlan> {
+    return this.request<ProviderPlan>(planningPrompt(prompt, fallback), planSchema, 4_500, 'planning', onProgress);
   }
 
   async generate(specification: MasterSpecification, onProgress?: (detail:string)=>Promise<void>, checkpoint?: (files:GeneratedFile[])=>Promise<void>): Promise<GeneratedFile[]> {
@@ -261,8 +271,8 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       const names = [...writing].map((item) => item.split('/').at(-1)).join(', ');
       await onProgress?.(`${ready.size} of ${total} files ready.${names ? ` Writing ${writing.size} at the same time: ${names}.` : ''}`);
     };
-    // The summary above replaces the per-file lines; only corrections are reported on their own.
-    const corrections = async (detail: string) => { if (detail.startsWith('Repairing')) await onProgress?.(detail); };
+    // The summary above replaces the per-file lines; only corrections and pauses are reported on their own.
+    const corrections = async (detail: string) => { if (/^(?:Repairing|Gemini is busy)/.test(detail)) await onProgress?.(detail); };
     const contractReady: FrontendRun['contractReady'] = (stage, files) => (stage === 'schema' ? schema : api).resolve(withFrontendContract(specification, files));
     const halt = (error: unknown): never => { stop.halt(error); throw error; };
     const [frontend, backend] = await Promise.allSettled([
@@ -279,6 +289,8 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
    * build re-requests only the file that is still missing.
    */
   get staged(): boolean { return this.stagedGeneration && Boolean(this.evidence); }
+  /** A stopped build of this provider may continue by itself: it asks only for the files that are missing. */
+  get continuesFromSavedFiles(): boolean { return this.staged && this.waitMs > 0; }
 
   async generateBackendManifest(specification: MasterSpecification, onProgress?: (detail: string) => Promise<void>, checkpoint?: (files: ProviderManifest['files']) => Promise<void>, run: BackendRun = {}): Promise<ProviderManifest> {
     const paths = BACKEND_PATHS, parallel = run.parallel ?? 1, stop = run.stop ?? new StopSignal();
@@ -286,6 +298,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     // Canonical models already exist in generated_contracts.py; a backend file that
     // redeclares one is rejected and retried, like a syntax error.
     const canonicalModels = Object.keys(specification.implementationContext?.applicationSchema?.models ?? {});
+    const approved = new Set(specification.requirements.map((requirement) => requirement.id));
     const files: ProviderManifest['files'] = [];
     // The other ways a file breaks the canonical contract (rebound model names, wrong
     // route paths, status codes, response or body models) get the same bounded retries.
@@ -306,7 +319,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     const sibling = (file: ProviderManifest['files'][number]) => parallel === 1 ? undefined : file.path === DOMAIN && /\bapp\.schemas\.contracts\b/.test(file.content) ? 'app.schemas.contracts' : file.path === CONTRACTS && /\bapp\.models\b/.test(file.content) ? 'app.models.domain' : undefined;
     const generateFile = async (path: string): Promise<void> => {
       // Only declared dependencies are sent, so a request never depends on which file finished first.
-      const known = files.filter((file) => buildsOn(path).includes(file.path));
+      const known = buildsOn(path).flatMap((needed) => files.filter((file) => file.path === needed));
       // The model and schema files do not depend on api.ts; the others need its query names.
       const input = [SERVICE, ROUTES, MAIN].includes(path) ? await stop.wait(run.complete ?? Promise.resolve(specification)) : specification;
       const accept = async (file: ProviderManifest['files'][number], detail: string) => {
@@ -322,6 +335,8 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
         const [syntax, contract, links] = await Promise.all([validatePythonSyntax([{...file,digest:digest(file.content)}]), contractIssues(file, input), linkIssues(file)]);
         const duplicates = canonicalModelRedefinitions(file.content, canonicalModels);
         if (syntax.status !== 'passed') return syntax;
+        if (approved.size && !file.requirementIds.some((item) => approved.has(item))) return { status: 'failed' as const, evidence: `${path} lists no approved requirement ID. Attach the IDs it implements, from: ${[...approved].join(', ')}.` };
+        if (canonicalModels.length && path === MAIN && !/FastAPI\s*\(/.test(file.content)) return { status: 'failed' as const, evidence: `${path} must create the application with FastAPI(...).` };
         if (duplicates.length) return { status: 'failed' as const, evidence: `${path} redefines canonical contract model(s) ${duplicates.join(', ')}. Import them from app.schemas.generated_contracts instead of declaring them; declare only models that are not in the canonical schema.` };
         if (sibling(file)) return { status: 'failed' as const, evidence: `${path} imports ${sibling(file)}, which is written at the same time and cannot be relied on. Import shared models from app.schemas.generated_contracts and declare the rest in ${path}.` };
         if (contract.length) return { status: 'failed' as const, evidence: `${path} breaks the canonical API contract in shared/application-schema.json: ${contract.slice(0, 8).join('; ')}` };
@@ -347,14 +362,18 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       if (cached?.path === path && (await examine(cached)).status === 'passed') return accept(cached, 'Reusing syntax-checked Gemini backend');
       await onProgress?.(`Gemini backend ${files.length+1}/${paths.length}: generating ${path} as plain source.`);
       await run.track?.(path, 'writing');
-      // Fixed per-file cap and no automatic retry of a truncated file: a resumed build
-      // re-requests only this file, so no accepted source is paid for twice.
-      let manifest = await this.requestOnce<ProviderManifest>(prompt, singleFileSchema(path), 4_096, 'backend');
+      // Fixed per-file cap. A build that waits for the service also repeats a truncated or
+      // unreadable answer once; otherwise a resumed build re-requests only this file.
+      const ask = (text: string, task: GenerationTask) => this.waitMs ? this.request<ProviderManifest>(text, singleFileSchema(path), 4_096, task, onProgress) : this.requestOnce<ProviderManifest>(text, singleFileSchema(path), 4_096, task);
+      let manifest = await ask(prompt, 'backend');
       for (let attempt = 0; attempt <= MAX_BACKEND_FILE_REPAIRS; attempt++) {
         const file = manifest.files?.[0];
         if (!Array.isArray(manifest.files) || manifest.files.length !== 1 || file?.path !== path || typeof file.content !== 'string' || !file.content.trim() || !Array.isArray(file.requirementIds) || !file.requirementIds.every((item) => typeof item === 'string')) {
           await this.evidence?.record({event:'backend_file_shape_rejected',provider:this.id,model:this.model,path,receivedManifest:manifest}).catch(()=>console.warn('Local rejected manifest could not be saved.'));
-          throw new ApiError(502,'GEMINI_BACKEND_FILE_INVALID',`Gemini must return exactly one source file at ${path}. No source was accepted.`);
+          if (!this.waitMs || stop.error !== undefined || attempt === MAX_BACKEND_FILE_REPAIRS) throw new ApiError(502,'GEMINI_BACKEND_FILE_INVALID',`Gemini must return exactly one source file at ${path}. No source was accepted.`);
+          await onProgress?.(`Repairing ${path}: the answer did not contain exactly this file.`);
+          manifest = await ask(`${prompt}\n\nThe previous answer did not contain exactly one complete file at ${path} with its requirement IDs. Return exactly that.`, 'repair');
+          continue;
         }
         const check = await examine(file);
         if (check.status === 'passed') {
@@ -365,7 +384,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
         if (stop.error !== undefined) throw stop.error;
         if (attempt === MAX_BACKEND_FILE_REPAIRS) throw new ApiError(502,'GEMINI_PYTHON_REPAIR_EXHAUSTED',`${path} failed validation after ${attempt} repairs. ${check.evidence}`);
         await onProgress?.(`Repairing Gemini Python syntax in ${path}.`);
-        manifest = await this.requestOnce<ProviderManifest>(`${prompt}\n\nCorrect only this rejected file. Rejection: ${check.evidence}. Previous source: ${JSON.stringify(file)}`,singleFileSchema(path),4_096,'repair');
+        manifest = await ask(`${prompt}\n\nCorrect only this rejected file. Rejection: ${check.evidence}. Previous source: ${JSON.stringify(file)}`, 'repair');
       }
     };
     await runFileGraph(paths.map((path) => ({ path, after: buildsOn(path), run: () => generateFile(path) })), parallel, stop);
@@ -378,7 +397,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       // canonical shared/application-schema.json, ForgeWeb derives the TypeScript and
       // Pydantic bindings from it deterministically, then each frontend file is
       // requested on its own with only its dependency signatures as context.
-      const manifest = await generateFrontendPages(specification, (prompt, path, budget) => this.request<ProviderManifest>(prompt, singleFileSchema(path), geminiStagedFileCap(budget), path === 'shared/application-schema.json' ? 'planning' : 'frontend'), this.evidence!, onProgress, checkpoint, run);
+      const manifest = await generateFrontendPages(specification, (prompt, path, budget) => this.request<ProviderManifest>(prompt, singleFileSchema(path), geminiStagedFileCap(budget), path === 'shared/application-schema.json' ? 'planning' : 'frontend', onProgress), this.evidence!, onProgress, checkpoint, { ...run, forgiveLooks: this.waitMs > 0 });
       const issues = frontendSourceIssues(manifest.files);
       if (issues.length) throw new ApiError(422, 'MODEL_FRONTEND_INTERACTIONS_INVALID', issues.join('; '));
       return manifest;
@@ -430,24 +449,27 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     return cached&&validFrontendCheckpoint(cached,specification)?{files:cached}:undefined;
   }
 
-  private async request<T>(prompt: string, schema: object, maxOutputTokens: number, task: GenerationTask = 'frontend'): Promise<T> {
+  private async request<T>(prompt: string, schema: object, maxOutputTokens: number, task: GenerationTask = 'frontend', notify?: Notify): Promise<T> {
     try {
-      return await this.requestOnce<T>(prompt, schema, maxOutputTokens, task);
+      return await this.requestOnce<T>(prompt, schema, maxOutputTokens, task, notify);
     } catch (error) {
+      if (this.waitMs && error instanceof ApiError && ["GEMINI_EMPTY_RESPONSE", "GEMINI_OUTPUT_STOPPED"].includes(error.code)) return this.requestOnce<T>(`${prompt}\n\nThe previous answer ended without a result. Write original source of your own and return the complete JSON object matching the schema.`, schema, maxOutputTokens, 'repair', notify);
       if (!(error instanceof ApiError) || !["GEMINI_INVALID_JSON", "GEMINI_TRUNCATED"].includes(error.code)) throw error;
       const retryCap = Math.min(maxOutputTokens * 2, GEMINI_MAX_OUTPUT_TOKENS);
       // Repeating a truncated request at the same cap would be billed again and stop at the same limit.
       if (error.code === "GEMINI_TRUNCATED" && retryCap <= maxOutputTokens) throw new ApiError(error.status, error.code, `${error.message} The ${maxOutputTokens}-token ceiling was already used, so the request was not repeated; saved files are kept and the build can be resumed.`);
-      return this.requestOnce<T>(`${prompt}\n\nThe previous response was incomplete or invalid JSON. Return a complete, concise JSON object matching the schema. Escape source strings correctly. No markdown fences or commentary.`, schema, retryCap, 'repair');
+      return this.requestOnce<T>(`${prompt}\n\nThe previous response was incomplete or invalid JSON. Return a complete, concise JSON object matching the schema. Escape source strings correctly. No markdown fences or commentary.`, schema, retryCap, 'repair', notify);
     }
   }
 
   /**
    * One metered Gemini call. An open circuit or exhausted build budget fails before
    * any network request; failures are classified so failover skips permanent errors.
+   * With `waitMs`, limits, overloads and lost connections are waited out here, or bridged
+   * with the fallback model, so they do not end a build that has already started.
    */
-  private async requestOnce<T>(prompt: string, schema: object, maxOutputTokens: number, task: GenerationTask = 'frontend'): Promise<T> {
-    const model = this.modelFor(task);
+  private async requestOnce<T>(prompt: string, schema: object, maxOutputTokens: number, task: GenerationTask = 'frontend', notify?: Notify): Promise<T> {
+    let model = this.modelFor(task);
     this.breaker.check(`Gemini (${model})`);
     // Conservative local estimate (about 3 bytes per token), not a tokenizer: it only
     // decides whether the request could fit the build's input budget before sending.
@@ -459,12 +481,32 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     const meter: { inputTokens?: number; outputTokens?: number; thinkingTokens?: number } = {};
     try {
       let result: T;
-      for (let waits = 0;; waits++) {
-        try { started = Date.now(); result = await this.send<T>(model, prompt, schema, cap, meter); break; }
+      const deadline = Date.now() + (this.waitMs || (this.parallel > 1 ? MAX_BRIEF_WAITS * MAX_BRIEF_WAIT_MS : 0));
+      for (let repeats = 0, briefWaits = 0, last: unknown;;) {
+        const turn = this.pauses.next(this.modelFor(task));
+        if (turn.waitMs > 0) {
+          if (Date.now() + turn.waitMs > deadline) throw last ?? new ProviderError(503, 'GEMINI_OVERLOADED', `Gemini stayed unavailable for ${Math.round(this.waitMs / 60_000)} minutes. ${actionFor('overloaded', 'Gemini')}`, 'overloaded');
+          await notify?.(`Gemini is busy. The build continues by itself in ${Math.ceil(turn.waitMs / 1000)} seconds; finished files are kept.`);
+          // Slightly apart, so the waiting requests do not all return in the same instant.
+          await new Promise((resolve) => setTimeout(resolve, turn.waitMs + Math.random() * 500));
+          continue;
+        }
+        model = turn.model;
+        try { started = Date.now(); result = await this.send<T>(model, prompt, schema, cap, meter); this.pauses.succeeded(model, started); break; }
         catch (error) {
-          const pause = this.parallel > 1 && error instanceof ProviderError && ['rate_limited', 'quota'].includes(error.kind) ? error.retryAfterMs : undefined;
-          if (pause === undefined || pause > MAX_RATE_LIMIT_WAIT_MS || waits === MAX_RATE_LIMIT_WAITS) throw error;
-          await new Promise((resolve) => setTimeout(resolve, pause + 250));
+          const kind = classifyApiError(error);
+          if (model !== this.modelFor(task) && ['auth', 'permission', 'model_not_found', 'bad_request', 'unknown'].includes(kind)) {
+            this.pauses.withoutFallback();
+            recordModelCall({ provider: this.id, model, task, status: 'error', latencyMs: Date.now() - started, errorCode: error instanceof ApiError ? error.code : 'UNKNOWN' });
+            continue;
+          }
+          const retryAfter = error instanceof ProviderError ? error.retryAfterMs : undefined;
+          const waits = this.waitMs ? isTemporary(kind) : this.parallel > 1 && ['rate_limited', 'quota'].includes(kind) && retryAfter !== undefined && retryAfter <= MAX_BRIEF_WAIT_MS && ++briefWaits <= MAX_BRIEF_WAITS;
+          if (!waits) throw error;
+          if (error instanceof ProviderError && error.mayBeBilled && ++repeats > MAX_BILLED_REPEATS) throw error;
+          last = error;
+          this.pauses.failed(model, kind, started, retryAfter);
+          recordModelCall({ provider: this.id, model, task, status: 'error', latencyMs: Date.now() - started, errorCode: error instanceof ApiError ? error.code : 'UNKNOWN' });
         }
       }
       this.breaker.success();
@@ -473,7 +515,8 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     } catch (error) {
       const kind = classifyApiError(error);
       // Unusable output proves the service works; only service-level failures trip the circuit.
-      if (!['invalid_output', 'truncated', 'safety', 'budget'].includes(kind)) this.breaker.failure(kind, providerErrorMessage(error), error instanceof ProviderError ? error.retryAfterMs : undefined);
+      // With waitMs the shared pauses already hold requests back, so Resume may ask at once.
+      if (!['invalid_output', 'truncated', 'safety', 'budget'].includes(kind) && !(this.waitMs && isTemporary(kind))) this.breaker.failure(kind, providerErrorMessage(error), error instanceof ProviderError ? error.retryAfterMs : undefined);
       recordModelCall({ provider: this.id, model, task, status: 'error', latencyMs: Date.now() - started, errorCode: error instanceof ApiError ? error.code : 'UNKNOWN', ...meter });
       throw error;
     } finally {
@@ -484,7 +527,10 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
   private async send<T>(model: string, prompt: string, schema: object, maxOutputTokens: number, meter: { inputTokens?: number; outputTokens?: number; thinkingTokens?: number }): Promise<T> {
     const started = Date.now();
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    // Writing a full answer takes about 6 ms per token; a request far beyond that hangs, so a
+    // waiting build asks again instead of standing still for the whole configured limit.
+    const limitMs = this.waitMs ? Math.min(this.timeoutMs, 30_000 + maxOutputTokens * 12) : this.timeoutMs;
+    const timeout = setTimeout(() => controller.abort(), limitMs);
     try {
       const response = await fetchWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
         method: "POST",
@@ -544,9 +590,9 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       }
     } catch (error) {
       if (error instanceof ApiError) throw error;
-      if ((error as Error).name === "AbortError") throw new ProviderError(504, "GEMINI_TIMEOUT", `Gemini generation exceeded the ${Math.round(this.timeoutMs / 1000)}-second limit (FORGEWEB_GEMINI_TIMEOUT_SECONDS). ${actionFor('timeout', 'Gemini')}`, 'timeout');
+      if ((error as Error).name === "AbortError") throw new ProviderError(504, "GEMINI_TIMEOUT", `Gemini generation exceeded the ${Math.round(limitMs / 1000)}-second limit (FORGEWEB_GEMINI_TIMEOUT_SECONDS). ${actionFor('timeout', 'Gemini')}`, 'timeout', undefined, true);
       if (error instanceof SyntaxError) throw new ApiError(502, "GEMINI_INVALID_JSON", "Gemini returned an invalid JSON response envelope.");
-      throw new ProviderError(502, "GEMINI_UNAVAILABLE", `Gemini could not be reached from the ForgeWeb server. ${networkFailureDetail(error)}`, 'network');
+      throw new ProviderError(502, "GEMINI_UNAVAILABLE", `Gemini could not be reached from the ForgeWeb server. ${networkFailureDetail(error)}`, 'network', undefined, !neverSent(error));
     } finally {
       clearTimeout(timeout);
     }
@@ -1214,7 +1260,8 @@ export function createGenerationProviderFromEnv(rawEnvironment: Record<string, s
   if (["auto", "dual"].includes(requestedMode) && groq && openRouter) return new GroqOpenRouterGenerationProvider(groq, openRouter);
   if (["auto", "openrouter"].includes(requestedMode) && openRouter) return openRouter;
   if (["auto", "groq"].includes(requestedMode) && groq) return groq;
-  if (["auto", "gemini"].includes(requestedMode) && gemini) return gemini;
+  // Without another provider to fail over to, a limited or overloaded Gemini is waited out.
+  if (["auto", "gemini"].includes(requestedMode) && gemini) return new GeminiGenerationProvider(geminiKey!, geminiConfig.model, evidence, { ...geminiConfig, staged: Boolean(evidence), waitMs: MAX_SERVICE_WAIT_MS });
   return undefined;
 }
 

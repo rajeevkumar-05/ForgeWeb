@@ -152,3 +152,34 @@ test('a short rate limit is waited out when requests run in parallel, and stays 
   calls=0;await assert.rejects(new GeminiGenerationProvider('key').edit(spec,edit as never),/status 429/);assert.equal(calls,1);
   assert.equal(geminiModelConfiguration({}).parallel,12);assert.equal(geminiModelConfiguration({FORGEWEB_PARALLEL_REQUESTS:'1'}).parallel,1);assert.equal(geminiModelConfiguration({FORGEWEB_PARALLEL_REQUESTS:'many'}).parallel,12);
 });
+
+test('a build that waits for the service corrects unusable answers by itself and never buys a finished file again',async(t)=>{
+  const dir=await mkdtemp(join(tmpdir(),'resilient-build-'));
+  try{
+    const spec=await specification(),shell='frontend/src/components/Shell.tsx',app='frontend/src/App.tsx',routes='backend/app/api/routes.py',service='backend/app/services/application_service.py',domain='backend/app/models/domain.py',page=frontendPagePaths(spec)[0];
+    // The model keeps using a class name without a style, and domain.py arrives after contracts.py.
+    const {state,fetcher}=gemini(spec,async(path,content)=>{if(path===domain)await pause(120);return path===shell?content.replace('className="app-header"','className="app-header unknown-class"'):content;});
+    const answer=(finishReason:string,text?:string)=>new Response(JSON.stringify({usageMetadata:{promptTokenCount:100,candidatesTokenCount:50},candidates:[{finishReason,content:{parts:text===undefined?[]:[{text}]}}]}));
+    const first:Record<string,()=>Response>={
+      [routes]:()=>answer('MAX_TOKENS','{"files":[{"path":"backend/app/api/rou'),
+      [service]:()=>answer('STOP','{"files":[]}'),
+      [app]:()=>answer('RECITATION'),
+    };
+    t.mock.method(globalThis,'fetch',async(url:string,init:RequestInit)=>{
+      const path=JSON.parse(init.body as string).generationConfig.responseJsonSchema.properties.files.items.properties.path.enum[0] as string,reply=first[path];
+      if(reply){delete first[path];state.requests.push(path);return reply();}
+      const response=await fetcher(url,init);if(path!==page)return response;
+      const body=await response.json() as {candidates:Array<{content:{parts:Array<{text:string}>}}>},part=body.candidates[0].content.parts[0],manifest=JSON.parse(part.text);manifest.files[0].requirementIds.push('REQ-999');part.text=JSON.stringify(manifest);return new Response(JSON.stringify(body));
+    });
+    const provider=()=>new GeminiGenerationProvider('key','gemini-3.8-flash',new GenerationEvidence(dir),{staged:true,parallel:12,waitMs:60_000});
+    assert.equal(provider().continuesFromSavedFiles,true);
+    const files=await provider().generate(spec);
+    const count=(path:string)=>state.requests.filter(item=>item===path).length;
+    assert.deepEqual([routes,service,app].map(count),[2,2,2],'each unusable answer is asked for once more');
+    assert.equal(count(shell),2,'one correction for looks, then the working file is kept');
+    assert.match(files.find(file=>file.path===shell)!.content,/unknown-class/);
+    assert.equal(count(page),1);assert.deepEqual(files.find(file=>file.path===page)!.requirementIds,[spec.requirements[0].id],'an unknown requirement ID is dropped');
+    state.requests.length=0;await provider().generate(spec);
+    assert.deepEqual(state.requests,[],'saved files are found again although domain.py finished last');
+  }finally{await rm(dir,{recursive:true,force:true});}
+});

@@ -25,7 +25,7 @@ export function LiveRuntime({projectId,versionId,validationStatus,checks=[],onVa
     <button type="button" className="button workspace-button" disabled={busy||(!state?.hasSession&&!healthy&&(!versionId||!eligible))} onClick={()=>void act(healthy||state?.hasSession?'stop':'start')}>{state?.cleanupPending?'Retry cleanup':healthy||state?.hasSession?'Stop live preview':'Start live preview'}</button>
     <button type="button" className="button workspace-button" disabled={busy} onClick={()=>void act('refresh')}>Check health</button>
     {healthy&&state?.url&&<a href={state.url} target="_blank" rel="noreferrer">Open live app ↗</a>}</div>
-    <p>{state?.message??'Starts isolated containers; first prepare the runtime dependencies. Stops automatically after 15 minutes; SQLite data is retained.'}</p>
+    <p>{state?.message??'Starts isolated containers; first prepare the runtime dependencies. Stops automatically after 60 minutes; SQLite data is retained.'}</p>
     <p>Selected version: {validationStatus??'loading'} · Source validation does not guarantee application workflows.</p>
     {!!checks.length&&<details><summary>Version validation checks</summary><ul>{checks.map(check=><li key={check.id}>{check.name}: {check.status}{check.status==='failed'&&<pre>{check.evidence}</pre>}</li>)}</ul></details>}
     {error&&<p role="alert">{error}</p>}

@@ -32,7 +32,7 @@ import BuildProposal from "./components/BuildProposal";
 import ProjectLibrary from "./components/ProjectLibrary";
 import { ProviderStatus } from "./components/ProviderStatus";
 import FloatingLines from "./components/react-bits/FloatingLines";
-import { BuildWaitTimeoutError, confirmBuild, createBuild, waitForBuild, type BuildResponse } from "./lib/forgeweb-api";
+import { confirmBuild, createBuild, isBuildRunning, waitForBuild, type BuildResponse } from "./lib/forgeweb-api";
 
 const floatingLinesGradient = ["#50c7f0", "#000000", "#0ac0e0"];
 
@@ -94,92 +94,82 @@ function Hero() {
   const activeStage = buildStages[Math.max(stage, 0)];
   const ActiveStageIcon = activeStage.icon;
 
+  // Only the build the user chose last may update the page. A build that was left keeps
+  // running on the server and can be opened again under My Projects.
+  const monitor = useRef(0);
+  const follow = async (buildId: string) => {
+    const token = ++monitor.current;
+    const isCurrent = () => token === monitor.current;
+    setRunning(true);
+    try {
+      const finished = await waitForBuild(buildId, (progress) => {
+        setBuild(progress);
+        setStage(visibleBuildStage(progress));
+        setStatusDetail(visibleBuildDetail(progress));
+      }, { isCurrent });
+      if (!finished || !isCurrent()) return;
+      setProjectRefreshToken((value) => value + 1);
+      if (finished.status === "failed" || finished.status === "needs_context") {
+        setStatusDetail(`Build stopped — ${finished.error?.message ?? finished.stageDetail}`);
+      } else if (finished.status === "awaiting_confirmation") {
+        setStatusDetail(finished.error?.message ?? "Architecture ready — review the requirements and confirm before any source is generated.");
+      }
+    } catch (error) {
+      if (isCurrent()) setStatusDetail(error instanceof Error ? error.message : "The build could not be monitored. Saved progress is retained.");
+    } finally {
+      if (isCurrent()) setRunning(false);
+    }
+  };
+
+  /** Sends one request that starts work on the server, then follows the build. */
+  const startAndFollow = async (request: () => Promise<BuildResponse>) => {
+    const token = ++monitor.current;
+    setRunning(true);
+    try {
+      const started = await request();
+      if (token !== monitor.current) return;
+      setBuild(started);
+      await follow(started.id);
+    } catch (error) {
+      if (token !== monitor.current) return;
+      setStatusDetail(`Build not started — ${error instanceof Error ? error.message : "the server did not accept the request."}`);
+      setRunning(false);
+    }
+  };
+
   const launchDemo = async (event: FormEvent) => {
     event.preventDefault();
     if (running) return;
-
-    setRunning(true);
     setBuildAreaHeight(Math.max(240,buildArea.current?.getBoundingClientRect().height??0));
     setStage(-1);
     setStatusDetail("Master spec — submitting the idea to the private build workspace…");
     window.requestAnimationFrame(()=>buildArea.current?.scrollIntoView({behavior:'smooth',block:'start'}));
-    try {
-      const created = await createBuild(prompt);
-      setBuild(created);
-      const completed = await waitForBuild(created.id, (build) => {
-        setBuild(build);
-        setStage(visibleBuildStage(build));
-        setStatusDetail(visibleBuildDetail(build));
-      });
-      if (completed.status === "failed" || completed.status === "needs_context") {
-        throw new Error(completed.error?.message ?? completed.stageDetail);
-      }
-      setBuild(completed);
-      setProjectRefreshToken((value) => value + 1);
-      if (completed.status === "awaiting_confirmation") {
-        setStage(1);
-        setStatusDetail("Architecture ready — review the requirements and confirm before any source is generated.");
-      } else {
-        setStage(3);
-        setStatusDetail(completed.stageDetail);
-      }
-    } catch (error) {
-      if (!(error instanceof BuildWaitTimeoutError)) setStage(-1);
-      setStatusDetail(error instanceof BuildWaitTimeoutError ? error.message : error instanceof Error ? `Build stopped — ${error.message}` : "Build stopped unexpectedly.");
-    } finally {
-      setRunning(false);
-    }
+    await startAndFollow(() => createBuild(prompt));
   };
 
   const confirmProposal = async () => {
     if (!build || running || build.status !== "awaiting_confirmation") return;
-    setRunning(true);
     setStatusDetail("Secure build — requirements confirmed; starting frontend and backend generation…");
-    try {
-      const confirmed = await confirmBuild(build.id);
-      setBuild(confirmed);
-      const completed = await waitForBuild(confirmed.id, (progress) => {
-        setBuild(progress);
-        setStage(visibleBuildStage(progress));
-        setStatusDetail(visibleBuildDetail(progress));
-      });
-      if (completed.status === "failed" || completed.status === "needs_context") {
-        throw new Error(completed.error?.message ?? completed.stageDetail);
-      }
-      setBuild(completed);
-      setProjectRefreshToken((value) => value + 1);
-      if (completed.status === "awaiting_confirmation") {
-        setStage(1);
-        setStatusDetail(completed.error?.message ?? completed.stageDetail);
-        return;
-      }
-      setStage(3);
-      setStatusDetail(completed.stageDetail);
-    } catch (error) {
-      setStatusDetail(error instanceof BuildWaitTimeoutError ? error.message : error instanceof Error ? `Build stopped — ${error.message}` : "Build stopped unexpectedly.");
-    } finally {
-      setRunning(false);
-    }
+    await startAndFollow(() => confirmBuild(build.id));
   };
 
-  const updateResumedBuild = async (updated:BuildResponse) => {
-    setBuild(updated);setStatusDetail(updated.stageDetail);
-    if(updated.status!=='generating')return;
-    setRunning(true);
-    try{
-      await waitForBuild(updated.id,progress=>{setBuild(progress);setStage(visibleBuildStage(progress));setStatusDetail(visibleBuildDetail(progress));});
-      setProjectRefreshToken(value=>value+1);
-    }catch(error){setStatusDetail(error instanceof Error?error.message:'Could not monitor resumed build. Saved progress is retained.');}
-    finally{setRunning(false);}
+  const updateResumedBuild = async (updated: BuildResponse) => {
+    setBuild(updated);
+    setStatusDetail(updated.stageDetail);
+    if (isBuildRunning(updated)) await follow(updated.id);
   };
 
   const openSavedProject = (savedBuild: BuildResponse) => {
+    monitor.current++;
+    setRunning(false);
     setBuild(savedBuild);
     setStage(visibleBuildStage(savedBuild));
     setStatusDetail(savedBuild.status === "completed" ? `Saved project opened — ${savedBuild.stageDetail}` : visibleBuildDetail(savedBuild));
+    if (isBuildRunning(savedBuild)) void follow(savedBuild.id);
   };
 
   const startNewChat = () => {
+    monitor.current++;
     setPrompt("");
     setBuild(null);
     setStage(-1);

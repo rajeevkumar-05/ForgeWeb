@@ -134,6 +134,11 @@ export async function runtimeAction(projectId:string,action:'start'|'stop'|'refr
 export async function validateRuntimeVersion(projectId:string,versionId:string){return (await request<{workspace:ProjectWorkspace}>(`/api/projects/${encodeURIComponent(projectId)}/runtime/validate`,{method:'POST',body:JSON.stringify({versionId})})).workspace;}
 export async function readStorage(projectId?:string,collection='',offset=0){return (await request<{storage:StorageView}>(projectId?`/api/projects/${encodeURIComponent(projectId)}/storage?collection=${encodeURIComponent(collection)}&offset=${offset}`:'/api/storage')).storage;}
 
+class RequestError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -141,7 +146,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   // A proxy or crash can return a non-JSON body; report the HTTP status instead of a parse error.
   const payload = await response.json().catch(() => ({})) as T & { error?: { message?: string } };
-  if (!response.ok) throw new Error(payload.error?.message ?? `Request failed with status ${response.status}.`);
+  if (!response.ok) throw new RequestError(response.status, payload.error?.message ?? `Request failed with status ${response.status}.`);
   return payload;
 }
 
@@ -240,21 +245,40 @@ export async function downloadProjectZip(projectId: string): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
+/** The build runs on the server, so a missed status check says nothing about the build itself. */
+const CONNECTION_GRACE_MS = 60_000;
+
 export async function waitForBuild(
   buildId: string,
   onProgress: (build: BuildResponse) => void,
-  options: { intervalMs?: number; timeoutMs?: number } = {},
-): Promise<BuildResponse> {
-  const intervalMs = options.intervalMs ?? 1_000;
+  options: { intervalMs?: number; timeoutMs?: number; isCurrent?: () => boolean } = {},
+): Promise<BuildResponse | undefined> {
+  const intervalMs = options.intervalMs ?? 500;
   const timeoutMs = options.timeoutMs ?? 20 * 60_000;
   const startedAt = Date.now();
+  let answeredAt = startedAt;
   while (Date.now() - startedAt < timeoutMs) {
-    const build = await getBuild(buildId);
-    onProgress(build);
-    if (["awaiting_confirmation", "completed", "failed", "needs_context"].includes(build.status)) return build;
+    let build: BuildResponse | undefined;
+    try {
+      build = await getBuild(buildId);
+      answeredAt = Date.now();
+    } catch (error) {
+      if (error instanceof RequestError && error.status < 500) throw error;
+      if (Date.now() - answeredAt > CONNECTION_GRACE_MS) throw new BuildWaitTimeoutError("ForgeWeb's server is not answering. Finished files are saved: start the server again, then open this project under My Projects.");
+    }
+    // The page has moved on to another build; this one simply continues on the server.
+    if (options.isCurrent?.() === false) return undefined;
+    if (build) {
+      onProgress(build);
+      if (!isBuildRunning(build)) return build;
+    }
     await new Promise((resolve) => window.setTimeout(resolve, intervalMs));
   }
   throw new BuildWaitTimeoutError("Monitoring timed out; the server has not reported a terminal result. Check project activity before starting another build.");
+}
+
+export function isBuildRunning(build: BuildResponse): boolean {
+  return !["awaiting_confirmation", "completed", "failed", "needs_context"].includes(build.status);
 }
 
 export class BuildWaitTimeoutError extends Error {}

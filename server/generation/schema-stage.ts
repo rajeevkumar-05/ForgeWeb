@@ -74,8 +74,9 @@ export async function generateSchemaStage(spec:MasterSpecification,request:(prom
   const contentIssue=(candidate:File):string|undefined=>{try{validateApplicationSchema(JSON.parse(candidate.content),approvedRoutes);return undefined;}catch(error){return error instanceof ApiError?error.message:'Schema content is not valid JSON.';}};
   const accept=(response:{files:File[]}):File=>{
    if(response.files?.length!==1||response.files[0]?.path!==path)throw new ApiError(422,'APPLICATION_SCHEMA_INVALID','The schema stage must return one canonical schema file.');
-   const candidate=response.files[0];
-   if(!candidate.requirementIds?.length||!candidate.requirementIds.every(id=>requirements.includes(id)))throw new ApiError(422,'APPLICATION_SCHEMA_INVALID','Schema requirement mapping is invalid.');
+   // The schema implements the whole specification, so unknown IDs are dropped, not paid for again.
+   const mapped=response.files[0].requirementIds?.filter(id=>requirements.includes(id))??[],candidate={...response.files[0],requirementIds:mapped};
+   if(!mapped.length)throw new ApiError(422,'APPLICATION_SCHEMA_INVALID','Schema requirement mapping is invalid.');
    return {...candidate,content:normalizeWorkflowSteps(candidate.content)};
   };
   file=accept(await request(prompt,path,6000));

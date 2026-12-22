@@ -14,6 +14,8 @@ export function classifyHttpFailure(status: number, body = ""): ProviderErrorKin
   const text = body.toLowerCase();
   if (status === 401 || /api[_ ]key[_ ]invalid|api key not valid|invalid api key|unauthenticated/.test(text)) return "auth";
   if (status === 403) return "permission";
+  // Used-up prepaid credits also arrive as 429, but no amount of waiting brings them back.
+  if (/credits? (?:are|is|have been) depleted/.test(text)) return "permission";
   if (status === 404) return "model_not_found";
   if (status === 402) return "quota";
   if (status === 429) return /quota|resource_exhausted|billing|exceeded your current/.test(text) ? "quota" : "rate_limited";
@@ -40,10 +42,13 @@ export function classifyApiError(error: unknown): ProviderErrorKind {
 export class ProviderError extends ApiError {
   readonly kind: ProviderErrorKind;
   readonly retryAfterMs?: number;
-  constructor(status: number, code: string, message: string, kind: ProviderErrorKind, retryAfterMs?: number) {
+  /** The service may have accepted, and billed, the request before the connection failed. */
+  readonly mayBeBilled: boolean;
+  constructor(status: number, code: string, message: string, kind: ProviderErrorKind, retryAfterMs?: number, mayBeBilled = false) {
     super(status, code, message);
     this.kind = kind;
     this.retryAfterMs = retryAfterMs;
+    this.mayBeBilled = mayBeBilled;
   }
 }
 

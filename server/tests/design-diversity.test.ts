@@ -123,6 +123,21 @@ test("same prompt receives a new design seed and duplicate output fails after on
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test("a staged provider keeps a finished app with a familiar layout instead of buying it twice", async () => {
+  const { directory, fake, workflow } = await fixture();
+  const original = fake.generate;
+  let generations = 0;
+  fake.generate = async (spec) => { generations++; return original(spec); };
+  (fake as unknown as { staged: boolean }).staged = true;
+  try {
+    assert.equal((await build(workflow)).status, "completed");
+    const second = await build(workflow);
+    assert.equal(second.status, "completed", second.error?.message);
+    assert.equal(generations, 2, "one generation per build");
+    assert.ok(second.reviewFindings?.some((finding) => finding.severity === "warning" && /same page structure as an earlier project/.test(finding.message)));
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test("a genuinely changed composition passes the bounded redesign and is preserved on preview reads", async () => {
   const { directory, fake, workflow, store } = await fixture();
   const original = fake.generate;

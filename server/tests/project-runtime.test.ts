@@ -53,5 +53,8 @@ test('an isolated check that times out is repeated once locally before it counts
     assert.match(stuck.check.evidence,/The backend check did not finish within 60 seconds, nor within 120 seconds on a second run/);
     const broken=await verify(()=>new ApiError(503,'RUNTIME_DOCKER_FAILED','Docker run failed or timed out. ImportError: x'));
     assert.equal(broken.limits.length,1,'a real error is reported at once');assert.match(broken.check.evidence,/ImportError/);
+    const refused=()=>new ApiError(503,'RUNTIME_NOT_STARTED','Docker run failed or timed out. port is already allocated');
+    assert.equal((await verify(run=>run===1?refused():'FORGEWEB_BACKEND_EVIDENCE {}')).check.status,'passed','a container that did not start is started again');
+    await assert.rejects(verify(refused),{code:'VALIDATOR_UNAVAILABLE'},'Docker trouble is never reported as an error in the source');
   }finally{await rm(directory,{recursive:true,force:true});}
 });

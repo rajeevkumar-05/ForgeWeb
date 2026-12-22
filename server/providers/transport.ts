@@ -27,6 +27,12 @@ export async function fetchWithRetry(url: string, init: RequestInit, attempts = 
   throw new Error("Provider request requires at least one attempt.");
 }
 
+/** The connection was never made, so the request cannot have been processed. */
+export function neverSent(error: unknown): boolean {
+  const failure = error as { code?: string; cause?: { code?: string } } | null;
+  return ["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "ENETUNREACH", "EHOSTUNREACH"].includes(failure?.cause?.code ?? failure?.code ?? "");
+}
+
 export function networkFailureDetail(error: unknown): string {
   const failure = error as { code?: string; cause?: { code?: string } } | null;
   const code = failure?.cause?.code ?? failure?.code;

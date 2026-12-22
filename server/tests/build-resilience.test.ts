@@ -1,0 +1,120 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import type {GeneratedFile,MasterSpecification} from '../domain.ts';
+import {ApiError} from '../lib.ts';
+import type {EditPatch} from '../generation/project-edit.ts';
+import {classifyHttpFailure} from '../providers/errors.ts';
+import {GeminiGenerationProvider,createGenerationProviderFromEnv,type ApplicationGenerationProvider} from '../providers/generation-provider.ts';
+import {DEFAULT_FALLBACK_MODEL,geminiModelConfiguration} from '../providers/model-registry.ts';
+import {ServicePauses} from '../providers/patience.ts';
+import {emptyUsage,withUsage} from '../providers/usage.ts';
+import {JsonStore} from '../store.ts';
+import {BuildWorkflow,generateDeterministicFiles} from '../workflow.ts';
+
+const OWN='gemini-3.8-flash',BACKUP=DEFAULT_FALLBACK_MODEL;
+const spec={productName:'Probe',prompt:'probe',requirements:[],architecture:{backend:{modules:[],routes:[]},data:{rules:[]},frontend:{pages:[]}}} as unknown as MasterSpecification;
+const change={prompt:'Change',files:[],context:{paths:[],snippets:[]}} as never;
+const answer=()=>new Response(JSON.stringify({candidates:[{finishReason:'STOP',content:{parts:[{text:'{"status":"needs_context","message":"ok","edits":[]}'}]}}]}));
+const refusal=(status:number,message:string,retryDelay?:string)=>new Response(JSON.stringify({error:{status:status===429?'RESOURCE_EXHAUSTED':'UNAVAILABLE',message,details:retryDelay?[{retryDelay}]:[]}}),{status});
+const patient=(waitMs=60_000)=>new GeminiGenerationProvider('key',OWN,undefined,{parallel:12,waitMs,fallbackModel:BACKUP});
+/** Answers per model and records which models were asked. */
+function serve(t:{mock:{method:(object:object,name:string,implementation:unknown)=>unknown}},reply:(model:string,call:number)=>Response):string[]{
+  const asked:string[]=[];
+  t.mock.method(globalThis,'fetch',async(url:string)=>{const model=/models\/([^:]+):/.exec(String(url))![1];asked.push(model);return reply(model,asked.length);});
+  return asked;
+}
+
+test('requests share one pause, use the backup model only for longer ones, and return to their own model',()=>{
+  let now=0;const pauses=new ServicePauses(BACKUP,()=>now);
+  assert.deepEqual(pauses.next(OWN),{model:OWN,waitMs:0});
+  pauses.failed(OWN,'overloaded',0);assert.deepEqual(pauses.next(OWN),{model:OWN,waitMs:2_000},'a hiccup is waited out');
+  pauses.failed(OWN,'overloaded',-1);assert.equal(pauses.next(OWN).waitMs,2_000,'requests refused together count once');
+  now=2_000;pauses.failed(OWN,'overloaded',2_000);assert.deepEqual(pauses.next(OWN),{model:BACKUP,waitMs:0},'a longer pause is bridged');
+  now=14_000;assert.deepEqual(pauses.next(OWN),{model:OWN,waitMs:0});
+  pauses.succeeded(OWN,14_000);pauses.failed(OWN,'overloaded',14_000);assert.equal(pauses.next(OWN).waitMs,2_000,'a success starts the count again');
+  now=20_000;pauses.failed(OWN,'rate_limited',20_000,42_000);assert.equal(pauses.next(OWN).model,BACKUP);
+  pauses.failed(BACKUP,'rate_limited',20_000,30_000);assert.deepEqual(pauses.next(OWN),{model:BACKUP,waitMs:30_000},'both limited: the earlier one');
+  now=62_000;assert.deepEqual(pauses.next(OWN),{model:OWN,waitMs:0});
+  pauses.failed(OWN,'network',62_000);pauses.failed(OWN,'network',64_000);pauses.failed(OWN,'network',66_000);
+  assert.equal(pauses.next(OWN).model,OWN,'without a connection another model does not help');
+  pauses.withoutFallback();pauses.failed(OWN,'quota',70_000,50_000);assert.deepEqual(pauses.next(OWN),{model:OWN,waitMs:50_000});
+});
+
+test('a limited model hands its files to the backup model, and both calls are recorded',async(t)=>{
+  const asked=serve(t,model=>model===OWN?refusal(429,'You exceeded your current quota'):answer()),usage=emptyUsage(),provider=patient();
+  await withUsage(usage,async()=>{assert.equal((await provider.edit(spec,change)).status,'needs_context');assert.equal((await provider.edit(spec,change)).status,'needs_context');});
+  assert.deepEqual(asked,[OWN,BACKUP,BACKUP],'the limited model is not asked again during its pause');
+  assert.equal(usage.calls,3);assert.equal(usage.failedCalls,1);
+});
+
+test('a refused backup model is dropped, and the build reports the limit of its own model',async(t)=>{
+  const asked=serve(t,model=>model===OWN?refusal(429,'You exceeded your current quota','60s'):refusal(404,'model not found'));
+  await assert.rejects(patient(3_000).edit(spec,change),{code:'GEMINI_QUOTA_EXHAUSTED'});
+  assert.deepEqual(asked,[OWN,BACKUP]);
+});
+
+test('a lost connection is waited out, while a rejected key and used-up credits stop at once',async(t)=>{
+  let calls=0;const notices:string[]=[];
+  t.mock.method(globalThis,'fetch',async()=>{if(++calls===1)throw new TypeError('fetch failed',{cause:{code:'EHOSTUNREACH'}});return answer();});
+  assert.ok(await patient().plan('probe',spec,async detail=>{notices.push(detail);}));
+  assert.equal(calls,2);assert.match(notices.join(),/Gemini is busy\. The build continues by itself in 2 seconds; finished files are kept/);
+  const depleted='Your prepayment credits are depleted. Please go to AI Studio to manage your billing.';
+  assert.equal(classifyHttpFailure(429,depleted),'permission');
+  for(const [status,message] of [[401,'API key not valid'],[429,depleted]] as const){
+    calls=0;t.mock.method(globalThis,'fetch',async()=>{calls++;return refusal(status,message);});
+    await assert.rejects(patient().edit(spec,change));assert.equal(calls,1,message);
+  }
+});
+
+test('only a Gemini-only setup waits; the backup model can be changed or switched off',()=>{
+  assert.equal(geminiModelConfiguration({}).fallbackModel,BACKUP);
+  assert.equal(geminiModelConfiguration({FORGEWEB_GEMINI_FALLBACK_MODEL:'none'}).fallbackModel,undefined);
+  assert.equal(geminiModelConfiguration({FORGEWEB_GEMINI_FALLBACK_MODEL:'gemini-3.5-flash'}).fallbackModel,'gemini-3.5-flash');
+  assert.equal(geminiModelConfiguration({FORGEWEB_GEMINI_MODEL:BACKUP}).fallbackModel,undefined,'a model is no backup for itself');
+  assert.throws(()=>geminiModelConfiguration({FORGEWEB_GEMINI_FALLBACK_MODEL:'../x'}));
+  const provider=createGenerationProviderFromEnv({GEMINI_API_KEY:'offline-test-key',FORGEWEB_AI_PROVIDER:'gemini'} as never) as GeminiGenerationProvider;
+  assert.equal((provider as unknown as {waitMs:number}).waitMs,300_000);
+});
+
+async function wait(workflow:BuildWorkflow,id:string,statuses:string[]){for(let index=0;index<2_000;index++){const view=workflow.get(id);if(statuses.includes(view.status))return view;await new Promise(resolve=>setTimeout(resolve,5));}throw new Error('Fixture timeout');}
+async function approved(run:(store:JsonStore,buildId:string)=>Promise<void>){
+  const directory=await mkdtemp(join(tmpdir(),'forgeweb-resilience-')),store=new JsonStore(directory);await store.initialize();
+  try{
+    const initial=new BuildWorkflow(store,0,undefined,undefined,true),created=await initial.create('Build a task list with a dashboard and search.'),proposal=await wait(initial,created.id,['awaiting_confirmation']);
+    await store.mutate(state=>{state.specifications[proposal.specification!.id].generator={mode:'ai',provider:'google-gemini',model:'offline',message:'Fixture only'};});
+    await run(store,created.id);
+  }finally{store.close();await rm(directory,{recursive:true,force:true});}
+}
+const fake=(extra:Partial<ApplicationGenerationProvider>&Record<string,unknown>)=>({id:'google-gemini',mode:'ai',model:'offline',async plan(){throw new Error('Unexpected planning call');},async generate(input:MasterSpecification){return generateDeterministicFiles(input);},...extra}) as unknown as ApplicationGenerationProvider;
+const passing=async()=>({id:'verify',name:'Isolated frontend and backend verification',status:'passed' as const,evidence:'Fixture'});
+
+test('a build continues once by itself after a file stayed unusable, and stops as resumable after that',async()=>{
+  for(const failures of [1,2])await approved(async(store,buildId)=>{
+    let calls=0;const workflow=new BuildWorkflow(store,0,fake({staged:true,continuesFromSavedFiles:true,async generate(input:MasterSpecification){if(++calls<=failures)throw new ApiError(422,'MODEL_FRONTEND_FILE_INVALID','App.tsx was rejected 3 times');return generateDeterministicFiles(input);}}));
+    workflow.workspace.setCompiler(passing);await workflow.confirm(buildId);
+    const view=await wait(workflow,buildId,['completed','failed']);
+    assert.equal(calls,2);assert.equal(view.status,failures===1?'completed':'failed',view.error?.message);
+    if(failures===2){assert.equal(view.error?.code,'MODEL_FRONTEND_FILE_INVALID');assert.equal(view.error?.resumable,true);}
+  });
+  await approved(async(store,buildId)=>{
+    let calls=0;const workflow=new BuildWorkflow(store,0,fake({staged:true,continuesFromSavedFiles:true,async generate(){calls++;throw new ApiError(502,'GEMINI_AUTH_FAILED','Gemini generation failed with status 401');}}));
+    await workflow.confirm(buildId);assert.equal((await wait(workflow,buildId,['completed','failed'])).status,'failed');assert.equal(calls,1,'a rejected key is not tried again');
+  });
+});
+
+test('a repair that does not fit the file is asked for again with the reason',()=>approved(async(store,buildId)=>{
+  const prompts:string[]=[];
+  const provider=fake({async edit(_input:MasterSpecification,request:{prompt:string;files:GeneratedFile[]}):Promise<EditPatch>{
+    prompts.push(request.prompt);const before=request.files.find(file=>file.path==='frontend/preview.html')!.content;
+    return {status:'edited',message:'fixture',edits:[{path:'frontend/preview.html',before:prompts.length===1?'text that is not in the file':before,after:`${before}<!-- repaired -->`}]};
+  }});
+  const workflow=new BuildWorkflow(store,0,provider);
+  workflow.workspace.setCompiler(async files=>({id:'verify',name:'Isolated frontend and backend verification',status:files.find(file=>file.path==='frontend/preview.html')!.content.includes('repaired')?'passed':'failed',evidence:'frontend/preview.html: missing data-action handler'}));
+  await workflow.confirm(buildId);const view=await wait(workflow,buildId,['completed','failed']);
+  assert.equal(view.status,'completed',view.error?.message);assert.equal(prompts.length,2);
+  assert.match(prompts[1],/The previous repair could not be applied: .*Copy every `before` text exactly/);assert.doesNotMatch(prompts[0],/could not be applied/);
+  assert.deepEqual(view.repairs?.map(repair=>repair.status),['no_change','repaired']);
+}));

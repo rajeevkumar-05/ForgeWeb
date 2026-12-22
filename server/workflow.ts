@@ -40,6 +40,9 @@ import { actionFor, classifyApiError } from "./providers/errors.ts";
 import { applyEditPatch } from "./generation/project-edit.ts";
 import { affectedPaths, repairPrompt } from "./generation/repair-loop.ts";
 
+/** How often a build continues by itself after one file stayed unusable. Only that file is requested again. */
+const MAX_AUTOMATIC_CONTINUATIONS = 1;
+
 export type WorkflowOptions = {
   /** FORGEWEB_MAX_CONCURRENT_BUILDS; 0 disables the limit. Default 2. */
   maxConcurrentBuilds?: number;
@@ -663,7 +666,7 @@ export class BuildWorkflow {
         }
       } else if (this.generationProvider) {
         const provider = this.generationProvider;
-        const providerPlan = await this.metered(buildId, () => provider.plan(sourcePrompt, fallbackSpecification));
+        const providerPlan = await this.metered(buildId, () => provider.plan(sourcePrompt, fallbackSpecification, (detail) => this.stage(buildId, "specifying", detail)));
         specification = applyProviderPlan(fallbackSpecification, providerPlan, this.generationProvider);
       } else if (!this.legacyTemplates) {
         throw new ApiError(422, 'CRUD_PROMPT_NEEDS_DETAIL', 'For a local CRUD website, name the collections and fields. Example: Build an inventory CRUD website. Items: name, SKU (unique), quantity (integer, min 0).');
@@ -852,7 +855,7 @@ export class BuildWorkflow {
       await this.stage(buildId, "generating", specification.crud ? "Generating the approved record forms and persistent SQLite API." : specification.generator?.mode !== "deterministic"
         ? `${specification.generator?.provider ?? "AI"} is generating the approved React frontend and contract-matched Python backend.`
         : "Generating a secure prompt-specific application with the deterministic local fallback.");
-      let files: GeneratedFile[];
+      let files: GeneratedFile[], repeated = false;
       const verified = specification.crud ? undefined : await this.verifiedRepair(buildId, specification);
       if (specification.crud) {
         files = crudFiles(specification);
@@ -877,14 +880,25 @@ export class BuildWorkflow {
         // Every generation pass (initial, repair, redesign) reports progress, saves
         // accepted files and is metered, so a repair never loses or re-buys work
         // that the provider checkpoint cache already holds.
-        const generate = (input: MasterSpecification) => this.metered(buildId, () => provider.generate(input, progress, checkpoint));
+        const staged = Boolean((provider as { staged?: boolean }).staged);
+        const generate = async (input: MasterSpecification) => {
+          for (let continued = 0;; continued++) {
+            try { return await this.metered(buildId, () => provider.generate(input, progress, checkpoint)); }
+            catch (error) {
+              // Every accepted file is saved, so continuing asks only for the file whose answers
+              // stayed unusable, once more from the start. Anything else needs the user.
+              if (!(provider as { continuesFromSavedFiles?: boolean }).continuesFromSavedFiles || continued === MAX_AUTOMATIC_CONTINUATIONS || !["invalid_output", "truncated", "safety"].includes(classifyApiError(error))) throw error;
+              await this.stage(buildId, "generating", `One file could not be corrected (${error instanceof ApiError ? error.message.slice(0, 160) : "unknown reason"}). Continuing from the ${this.get(buildId).filePaths.length} saved files.`);
+            }
+          }
+        };
         try {
           files = await generate(specification);
         } catch (error) {
           // Staged providers already retried the rejected file once and kept every
           // accepted file; regenerating the whole application would re-buy them all.
           // The build fails as resumable and Resume continues from the checkpoint.
-          if(provider.id==='openai'||(provider as {staged?:boolean}).staged)throw error;
+          if(provider.id==='openai'||staged)throw error;
           if (!(error instanceof ApiError) || error.status !== 422 || !error.code.startsWith("MODEL_")) throw error;
           repaired = true;
           await this.stage(buildId, "generating", `Repairing invalid model output: ${error.message}`);
@@ -904,7 +918,10 @@ export class BuildWorkflow {
             .slice(-12)
             .map((project) => state.versionFiles[project.currentVersionId!] ?? []);
         };
-        if (repeatedLayout(files, previousLayouts())) {
+        // A staged build would have to buy every file again for a new layout. Its app is complete and
+        // was written for this specification, so the similarity is reported as a review note instead.
+        repeated = repeatedLayout(files, previousLayouts());
+        if (repeated && !staged) {
           if (repaired) throw new ApiError(422, "REPEATED_LAYOUT", "The repaired output repeats an existing layout. The generation repair limit was reached; no template was substituted.");
           await this.stage(buildId, "generating", "Repeated layout detected. Requesting a new composition from the approved architecture.");
           files = await generate({
@@ -944,6 +961,7 @@ export class BuildWorkflow {
 
       await this.stage(buildId, "reviewing", "Running an independent scope, simplicity, and traceability review.");
       const findings = review(specification, implementationTask, files);
+      if (repeated) findings.push({ id: id("finding"), severity: "warning", message: "The static preview has the same page structure as an earlier project." });
       if (findings.some((finding) => finding.severity === "error")) throw new ApiError(422, "REVIEW_FAILED", "Independent engineering review found blocking issues.");
       await this.store.mutate((database) => {
         database.builds[buildId].reviewFindings = findings;
@@ -965,13 +983,16 @@ export class BuildWorkflow {
       // affected files go to the editor; the build keeps its last generated files
       // if every attempt fails. Deterministic and CRUD builds are never sent to a model.
       const maxRepairs = this.options.maxRepairAttempts ?? 3;
-      let unfixed: string[] | undefined;
+      let unfixed: string[] | undefined, unusable: string | undefined;
       for (let attempt = 1; attempt <= maxRepairs && checks.some((check) => check.status === 'failed') && !specification.crud && specification.generator?.mode !== 'deterministic' && this.generationProvider?.edit; attempt++) {
         await this.workspace.assertValidatorReady();
         const failed = checks.find((check) => check.status === 'failed')!;
         await this.store.mutate((database) => { database.builds[buildId].validationChecks = checks; });
         await this.stage(buildId, "validating", `${failed.name} failed. Targeted repair ${attempt}/${maxRepairs}: sending only the failing evidence and affected files.`);
-        const repaired = await this.repairOnce(buildId, specification, files, failed, attempt, maxRepairs, implementationTask, unfixed);
+        const repaired = await this.repairOnce(buildId, specification, files, failed, attempt, maxRepairs, implementationTask, unfixed, unusable);
+        // The change did not fit the files. The next attempt is told why, so it is a new request.
+        if (typeof repaired === "string") { unusable = repaired; continue; }
+        unusable = undefined;
         // No file changed, so another attempt would send the same evidence and source
         // again. It is not paid for; the build fails as resumable instead.
         if (!repaired) break;
@@ -1038,11 +1059,11 @@ export class BuildWorkflow {
     }
   }
 
-  /** One targeted repair attempt. Returns the repaired files, or undefined when nothing safe changed. */
-  private async repairOnce(buildId: string, specification: MasterSpecification, files: GeneratedFile[], failed: ValidationCheck, attempt: number, maxAttempts: number, implementationTask: AgentTask, unfixed?: string[]): Promise<{ files: GeneratedFile[]; modifiedFiles: string[] } | undefined> {
+  /** One targeted repair attempt. Returns the repaired files, why the change did not fit, or undefined when nothing safe changed. */
+  private async repairOnce(buildId: string, specification: MasterSpecification, files: GeneratedFile[], failed: ValidationCheck, attempt: number, maxAttempts: number, implementationTask: AgentTask, unfixed?: string[], unusable?: string): Promise<{ files: GeneratedFile[]; modifiedFiles: string[] } | string | undefined> {
     const provider = this.generationProvider!;
     const paths = affectedPaths(failed.evidence, files);
-    const prompt = repairPrompt(failed, paths, attempt, maxAttempts, unfixed);
+    const prompt = repairPrompt(failed, paths, attempt, maxAttempts, unfixed, unusable);
     const record = async (status: RepairAttempt["status"], message: string, modifiedFiles: string[] = []) => {
       await this.store.mutate((database) => {
         const build = database.builds[buildId];
@@ -1061,6 +1082,10 @@ export class BuildWorkflow {
       // A spent budget stops repairs immediately; any other failure leaves the files unchanged and ends the repair loop.
       if (error instanceof ApiError && error.code === "GENERATION_BUDGET_EXCEEDED") { await record("failed", error.message); throw error; }
       const remaining = maxAttempts - attempt;
+      if (remaining && error instanceof ApiError && ["EDIT_STALE_PATCH", "EDIT_INVALID_PATCH"].includes(error.code)) {
+        await record("no_change", `${error.message} The next attempt is told why.`);
+        return error.message;
+      }
       await record("no_change", `${error instanceof Error ? error.message : "Repair failed."} No file changed.${remaining ? ` The remaining ${remaining} repair attempt(s) were not sent because they would repeat the same request.` : ""}`);
       return undefined;
     }

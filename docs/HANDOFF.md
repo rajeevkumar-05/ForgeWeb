@@ -94,6 +94,14 @@ Prices from Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
 
+- 2026-12-22, builds that keep going. In a rehearsal with a stand-in for Gemini, two refused requests opened the circuit breaker and a short overload ended the build after 24 seconds.
+  - New `server/providers/patience.ts` and `waitMs`, set only for the Gemini-only provider: shared pauses, a backup model, bounded repeats of billed requests, no breaker for temporary trouble. Setups with several providers still fail over at once.
+  - Truncated, empty or wrongly shaped answers are repeated for backend files and the schema too. Unknown requirement IDs are dropped. After one correction, class names without a style no longer stop a build. A build continues once by itself from saved files.
+  - Saved backend files were bought again on resume when `domain.py` finished after `contracts.py`; the prompt now lists dependencies in a fixed order.
+  - A repeated layout is a review note for the staged provider, instead of a second full generation followed by a failure. A repair that does not fit is asked for again with the reason. Docker's own start failures are repeated and never sent to the model.
+  - Page: a missed status check no longer shows "Build stopped"; a reopened project is followed while it builds; a build that was left no longer overwrites the page. Artificial stage delays are gone, and a live preview runs for 60 minutes.
+  - Rehearsed offline with an overload, a repeating outage, 6 requests a minute, a used-up daily quota, lost connections and unusable answers: all completed with 12/12 checks. A normal build took 64 seconds from approval at recorded Gemini speed. Not yet repeated with the real service; the look of an app can only be judged there.
+
 - 2026-12-22, faster builds. The rehearsal app needed about 380 seconds of generation because its files were requested one after another; Gemini wrote about 180 tokens a second. The model was not the limit, so it stays `gemini-3.8-flash`.
   - Files are now written side by side (`file-graph.ts`). New file `frontend/src/lib/view-contract.ts` settles the props of the shell and every page; `style-vocabulary.ts` fixes the class names, and ForgeWeb adds plain rules for names a stylesheet leaves out. `preview.html` is written without CSS and shows the app's own stylesheet. `FORGEWEB_PARALLEL_REQUESTS=1` writes files one after another, with the same agreements.
   - Budgets are reserved per running request. After a failure nothing new is requested, and running answers are saved for Resume. A 429 that names a pause of up to 30 seconds is waited out, twice at most.
