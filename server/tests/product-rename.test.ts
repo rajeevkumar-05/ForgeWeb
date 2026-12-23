@@ -14,7 +14,7 @@ import {BuildWorkflow} from '../workflow.ts';
 test('a request that only renames the application is recognised, everything else goes to the editor',()=>{
   for(const [prompt,name] of [
     ['replace classtrack with studenttrack','StudentTrack'],['Replace ClassTrack with StudentTrack.','StudentTrack'],['rename the app to Student Hub','Student Hub'],
-    ['Please change the app name from "Class Track" to "EduBook 2"','EduBook 2'],['change the name of the website to edu hub','Edu Hub'],['rename class-track as CLASSBOOK everywhere','CLASSBOOK'],
+    ['Please change the app name from "Class Track" to "EduBook 2"','EduBook 2'],['change the name of the website to edu hub','Edu Hub'],['rename class-track as CLASSBOOK everywhere','CLASSBOOK'],['replace classtrack with studenttrack only','StudentTrack'],['Rename ClassTrack to Task Desk everywhere, please.','Task Desk'],
     ['replace classtrack with studenttrack and make the header blue',undefined],['replace the save button with a submit button',undefined],['rename the Students page to Learners',undefined],
     ['change the app to dark mode',undefined],['replace ClassTrack with ClassTrack',undefined],["rename ClassTrack to O'Brien",undefined],['change ClassTrack color to red',undefined],
   ] as const)assert.equal(productRename(prompt,'ClassTrack'),name,prompt);

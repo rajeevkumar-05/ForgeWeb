@@ -35,7 +35,8 @@ export function productRename(prompt: string, present: string): string | undefin
     `${start}(?:(?:name|title)\\s+of\\s+the\\s+${thing}|${thing}(?:'s)?\\s+(?:name|title))\\s+(?:with|to|as|into)\\s+${quote}${name}${end}`,
     `^\\s*(?:please\\s+)?rename\\s+(?:the\\s+|this\\s+)?${thing}\\s+(?:to|as|into)\\s+${quote}${name}${end}`,
   ];
-  const request = prompt.replace(/[\s.!]+$/, "").replace(/\s+(?:everywhere|in all places|in the whole (?:app|application|project|website))$/i, "");
+  // Words after the name say how to do it; they are no part of the name.
+  const request = prompt.replace(/[\s.!]+$/, "").replace(/(?:[\s,]+(?:only|just|please|now|instead|everywhere|in all places|in the whole (?:app|application|project|website)))+$/i, "");
   for (const pattern of patterns) {
     const typed = new RegExp(pattern, "iu").exec(request)?.[1].replace(/\s+/g, " ").trim();
     if (!typed) continue;
