@@ -266,7 +266,16 @@ export async function validatePythonModuleLinks(files: GeneratedFile[], executab
   return checkPython(files,executable,true);
 }
 
+/** The checker itself did not work, so nothing is known about the source. It must not be corrected for that. */
+export const pythonCheckerUnavailable=(evidence:string):boolean=>/Python validation did not run|Python syntax checker (?:unavailable|returned an invalid result)/.test(evidence);
+
 async function checkPython(files:GeneratedFile[], executable:string, links:boolean):Promise<ValidationCheck>{
+  const check=await runPythonCheck(files,executable,links);
+  // A busy machine or a waking WSL can fail once. Repeating the check is free; a rejected file is not.
+  return check.status==='failed'&&/^Python syntax checker/.test(check.evidence)?runPythonCheck(files,executable,links):check;
+}
+
+async function runPythonCheck(files:GeneratedFile[], executable:string, links:boolean):Promise<ValidationCheck>{
   const python = files.filter((file) => file.path.endsWith(".py")).map(({ path, content }) => ({ path, content }));
   const result = (passed: boolean, evidence: string): ValidationCheck => ({ id: id("check"), name: links ? "Python module links" : "Python syntax", status: passed ? "passed" : "failed", evidence });
   if (!python.length) return result(true, "No Python source files in this project.");

@@ -5,7 +5,7 @@ import {frontendFilePaths,generateFrontendPages,hasDefaultExport,showsProductNam
 import {StopSignal,deferred,runFileGraph} from '../generation/file-graph.ts';
 import {pythonDependencyContext} from '../generation/python-context.ts';
 import { createRequestPacer, type RequestPacer } from "./request-pacer.ts";
-import { validatePythonSyntax, validatePythonModuleLinks } from "../python-validation.ts";
+import { validatePythonSyntax, pythonCheckerUnavailable, validatePythonModuleLinks } from "../python-validation.ts";
 import { GenerationEvidence } from "./generation-evidence.ts";
 import { withFrontendContract, frontendTypes } from '../generation/frontend-contract.ts';
 import {schemaBindingIssues} from '../generation/schema-binding-check.ts';
@@ -255,7 +255,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
     const frontend = await this.generateFrontendManifest(specification, onProgress, save);
     await save(frontend.files);
     const backend = await this.generateBackendManifest(withFrontendContract(specification,frontend.files),onProgress,async files=>save([...frontend.files,...files]));
-    return composeProviderApplication(frontend, backend, specification);
+    return composeProviderApplication(frontend, backend, specification, this.continuesFromSavedFiles);
   }
 
   /**
@@ -280,7 +280,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       stop.wait(schema.promise).then((early) => this.generateBackendManifest(early, corrections, save, { parallel: this.parallel, stop, complete: api.promise, track })).catch(halt),
     ]);
     if (frontend.status === 'rejected' || backend.status === 'rejected') throw stop.error;
-    return composeProviderApplication(frontend.value, backend.value, specification);
+    return composeProviderApplication(frontend.value, backend.value, specification, this.continuesFromSavedFiles);
   }
 
   /**
@@ -334,6 +334,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
         if (path === MAIN && parallel > 1) await stop.wait(routesReady.promise);
         const [syntax, contract, links] = await Promise.all([validatePythonSyntax([{...file,digest:digest(file.content)}]), contractIssues(file, input), linkIssues(file)]);
         const duplicates = canonicalModelRedefinitions(file.content, canonicalModels);
+        if (pythonCheckerUnavailable(syntax.evidence)) throw new ApiError(503, 'VALIDATOR_UNAVAILABLE', `${syntax.evidence} ${path} was not rejected and no further request was made. Finished files are saved; resume when Python answers again.`);
         if (syntax.status !== 'passed') return syntax;
         if (approved.size && !file.requirementIds.some((item) => approved.has(item))) return { status: 'failed' as const, evidence: `${path} lists no approved requirement ID. Attach the IDs it implements, from: ${[...approved].join(', ')}.` };
         if (canonicalModels.length && path === MAIN && !/FastAPI\s*\(/.test(file.content)) return { status: 'failed' as const, evidence: `${path} must create the application with FastAPI(...).` };
@@ -355,6 +356,7 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
         ...(canonicalModels.length ? [`These models already exist in app.schemas.generated_contracts: ${canonicalModels.join(', ')}. Never write a class with one of these names in ${path}; import the ones it needs from there. The file is rejected otherwise.${path.endsWith('/contracts.py') ? ' This file only re-exports them and adds models that are not in that list, so it is usually short.' : ''}`] : []),
         ...(parallel > 1 && [DOMAIN, CONTRACTS].includes(path) ? ['SEPARATE FILES: app/models/domain.py and app/schemas/contracts.py are written at the same time and must not import each other. Both may import app.schemas.generated_contracts.'] : []),
         ...(parallel > 1 && [ROUTES, MAIN].includes(path) ? ['ROUTER CONVENTION: app/api/routes.py defines `router = APIRouter()` without a prefix and writes the complete canonical path, including /api, in every decorator; it does not define /health. app/main.py imports that router, mounts it once with `app.include_router(router)` and no prefix, and defines GET /health itself.'] : []),
+        ...([SERVICE, ROUTES].includes(path) && input.implementationContext?.applicationSchema?.workflows?.length ? [`API SCENARIOS: after generation, ForgeWeb sends these requests in this order to the finished backend, starting with an empty database, and compares every listed value exactly, including its type and spelling ("1" is not "1.0"). {{name}} is a value captured from an earlier answer. Give these answers by general rules and never special-case the sample data; return a fixed text exactly as listed. ${JSON.stringify(input.implementationContext.applicationSchema.workflows)}`] : []),
         ...(parallel > 1 && path === MAIN ? ['STARTUP: the service and the routes are written at the same time as app/main.py, so it cannot know their functions. Import only the router and app.schemas; do not import app.services, app.models or app.repositories, and do not add startup work or sample data here.'] : []),
         context,
       ].join('\n\n');
@@ -400,7 +402,9 @@ export class GeminiGenerationProvider implements ApplicationGenerationProvider {
       // requested on its own with only its dependency signatures as context.
       const manifest = await generateFrontendPages(specification, (prompt, path, budget) => this.request<ProviderManifest>(prompt, singleFileSchema(path), geminiStagedFileCap(budget), path === 'shared/application-schema.json' ? 'planning' : 'frontend', onProgress), this.evidence!, onProgress, checkpoint, { ...run, forgiveLooks: this.waitMs > 0 });
       const issues = frontendSourceIssues(manifest.files);
-      if (issues.length) throw new ApiError(422, 'MODEL_FRONTEND_INTERACTIONS_INVALID', issues.join('; '));
+      // Every file was accepted on its own and is saved, so stopping here would stop again on each
+      // resume. A build that repairs itself reports these issues with its other checks instead.
+      if (issues.length && !this.continuesFromSavedFiles) throw new ApiError(422, 'MODEL_FRONTEND_INTERACTIONS_INVALID', issues.join('; '));
       return manifest;
     }
     const prompt=frontendImplementationPrompt(specification,false);
@@ -1140,7 +1144,8 @@ export class FrontendDualGeminiBackendProvider implements ApplicationGenerationP
   }
 }
 
-export async function composeProviderApplication(frontendManifest: ProviderManifest, backendManifest: ProviderManifest, specification: MasterSpecification): Promise<GeneratedFile[]> {
+/** `repairable`: content problems are left to the build's own checks, which can correct them; see applicationIssue. */
+export async function composeProviderApplication(frontendManifest: ProviderManifest, backendManifest: ProviderManifest, specification: MasterSpecification, repairable = false): Promise<GeneratedFile[]> {
   const requirements = specification.requirements.map((requirement) => requirement.id);
   const contract = createApiContract(specification,frontendManifest.files);
   const files=validateProviderManifest({ files: [
@@ -1154,10 +1159,27 @@ export async function composeProviderApplication(frontendManifest: ProviderManif
     { path: "ARCHITECTURE.md", content: specification.architecture.markdown, requirementIds: requirements },
     { path: "shared/api-contract.json", content: `${JSON.stringify(contract, null, 2)}\n`, requirementIds: requirements },
   ] }, specification);
+  if(repairable)return files;
+  assertApplicationContent(files,specification);
   const links=await validatePythonModuleLinks(files);
   const bindingIssues=schemaBindingIssues(files);if(bindingIssues.length)throw new ApiError(422,'APPLICATION_BINDINGS_INVALID',bindingIssues.join('; '));
   if(links.status!=='passed')throw new ApiError(422,'MODEL_PYTHON_LINKS_INVALID',links.evidence);
   return files;
+}
+
+/** The first problem of a complete application that its files show together, with the file to correct. */
+export async function applicationIssue(files: GeneratedFile[], specification: MasterSpecification): Promise<string | undefined> {
+  try { assertApplicationContent(files, specification); }
+  catch (error) {
+    if (!(error instanceof ApiError)) throw error;
+    const path = /PREVIEW|PRODUCT_NAME|MODEL_INTERACTIONS|TEMPLATE_REUSE|VISUAL_CONSTRAINT/.test(error.code) ? 'frontend/preview.html: ' : error.code === 'MODEL_APP_INVALID' ? 'frontend/src/App.tsx: ' : error.code === 'MODEL_SERVER_INVALID' ? 'backend/app/main.py: ' : '';
+    return `${path}${error.message}`;
+  }
+  const bindings = schemaBindingIssues(files);
+  if (bindings.length) return bindings.join('; ');
+  const links = await validatePythonModuleLinks(files);
+  // Without the local checker the isolated run in Docker still decides.
+  return links.status === 'passed' || pythonCheckerUnavailable(links.evidence) ? undefined : links.evidence;
 }
 
 function combinedProviderError(stage: string, primaryError: unknown, fallbackError: unknown): ApiError {
@@ -1389,13 +1411,18 @@ function validateProviderManifest(manifest: ProviderManifest, specification: Mas
         : candidate.content;
     return { path, content, requirementIds: traced, digest: digest(content) };
   });
-  const qualityIssues=frontendSourceIssues(files);
-  if(qualityIssues.length)throw new ApiError(422,'MODEL_FRONTEND_INTERACTIONS_INVALID',qualityIssues.join('; '));
   if (totalSize > 1_500_000) throw new ApiError(422, "MODEL_MANIFEST_TOO_LARGE", "The generated manifest exceeds the 1.5 MB safety limit.");
   const required = ["README.md", "REQUIREMENTS.md", "ARCHITECTURE.md", "INTERACTIONS.md", "shared/api-contract.json", "package.json", "index.html", "tsconfig.json", "frontend/src/App.tsx", "frontend/src/main.tsx", "frontend/src/vite-env.d.ts", "frontend/src/styles.css", "frontend/src/lib/api.ts", "frontend/preview.html", "backend/requirements.txt", "backend/app/main.py", "backend/app/api/routes.py", "backend/app/schemas/contracts.py", "backend/app/security/access_control.py", "backend/app/services/application_service.py", "backend/app/repositories/application_repository.py", "backend/tests/test_api.py"];
   for (const path of required) if (!seen.has(path)) throw new ApiError(422, "MODEL_REQUIRED_FILE_MISSING", `The generated manifest is missing ${path}.`);
   if (files.filter((file) => file.path.startsWith("frontend/src/")).length < 6) throw new ApiError(422, "MODEL_FRONTEND_MONOLITH", "The generated frontend must contain at least six source modules.");
   if (files.filter((file) => file.path.startsWith("backend/app/")).length < 7) throw new ApiError(422, "MODEL_BACKEND_MONOLITH", "The generated Python backend must contain at least seven source modules.");
+  return files;
+}
+
+/** Rules about the content of an otherwise complete application. A repair can meet each of them. */
+function assertApplicationContent(files: GeneratedFile[], specification: MasterSpecification): void {
+  const qualityIssues=frontendSourceIssues(files);
+  if(qualityIssues.length)throw new ApiError(422,'MODEL_FRONTEND_INTERACTIONS_INVALID',qualityIssues.join('; '));
   const byPath = new Map(files.map((file) => [file.path, file.content]));
   let packageManifest: { scripts?: Record<string, string>; dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
   try {
@@ -1419,7 +1446,6 @@ function validateProviderManifest(manifest: ProviderManifest, specification: Mas
   if (!hasDefaultExport(byPath.get("frontend/src/App.tsx") ?? "")) throw new ApiError(422, "MODEL_APP_INVALID", "Generated App.tsx must export the application component.");
   if (!/FastAPI\s*\(/.test(byPath.get("backend/app/main.py") ?? "")) throw new ApiError(422, "MODEL_SERVER_INVALID", "Generated backend entry must construct a FastAPI application.");
   if (!/authorize|access|role|permission/i.test(byPath.get("backend/app/security/access_control.py") ?? "")) throw new ApiError(422, "MODEL_ACCESS_CONTROL_INVALID", "Generated access-control module does not contain an authorization boundary.");
-  return files;
 }
 
 function createApiContract(specification: MasterSpecification,files:Array<{path:string;content:string}>): { version: string; product: string; routes: Array<{ method: string; path: string }>; frontendTypes:ReturnType<typeof frontendTypes> } {

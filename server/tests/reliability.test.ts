@@ -146,16 +146,19 @@ test('repair stops after three attempts, keeps generated files and never creates
 test('a build repair that changes nothing is reported and not paid for again',async()=>{
   const {directory,store,buildId}=await approvedAiBuild();
   try{
-    let edits=0;
-    const provider:ApplicationGenerationProvider={id:'openai',mode:'ai',model:'offline',async plan(){throw Error('Unexpected');},async generate(input){return generateDeterministicFiles(input);},async edit(){edits++;return {status:'needs_context',message:'routes.py is needed to fix the response model',edits:[]};}};
+    const prompts:string[]=[];
+    const provider:ApplicationGenerationProvider={id:'openai',mode:'ai',model:'offline',async plan(){throw Error('Unexpected');},async generate(input){return generateDeterministicFiles(input);},async edit(_input,request){prompts.push(request.prompt);return {status:'needs_context',message:'routes.py is needed to fix the response model',edits:[]};}};
     const workflow=new BuildWorkflow(store,0,provider);let executions=0;
     workflow.workspace.setCompiler(async()=>{executions++;return {id:'verify',name:'Isolated frontend and backend verification',status:'failed',evidence:'AssertionError: Response model disagrees with canonical binding: /api/tasks'};});
     await workflow.confirm(buildId);const failed=await wait(workflow,buildId,['completed','failed']);
     assert.equal(failed.error?.code,'FULL_STACK_VERIFICATION_FAILED');
-    assert.equal(edits,1,'the unchanged request was not sent a second and third time');
+    assert.equal(prompts.length,3,'a question is answered twice, then the build stops asking');
+    assert.equal(new Set(prompts).size,3,'no request was sent a second time unchanged');
+    assert.doesNotMatch(prompts[0],/asked for more information/);assert.match(prompts[1],/asked for more information instead of repairing: "routes\.py is needed/);
     assert.equal(executions,1,'nothing changed, so validation was not re-run');
-    assert.equal(failed.repairs?.length,1);assert.equal(failed.repairs?.[0].status,'no_change');
-    assert.match(failed.repairs![0].message,/routes\.py is needed.*No file changed\. The remaining 2 repair attempt\(s\) were not sent/);
+    assert.deepEqual(failed.repairs?.map(repair=>repair.status),['no_change','no_change','no_change']);
+    assert.match(failed.repairs![0].message,/routes\.py is needed.*The next request answers this/);
+    assert.match(failed.repairs![2].message,/routes\.py is needed.*No file changed\. The same failure was sent 3 times without a usable repair, so it is not paid for again/);
     assert.equal(failed.error?.resumable,true);
   }finally{store.close();await rm(directory,{recursive:true,force:true});}
 });
@@ -286,10 +289,10 @@ test('a resumed build keeps a paid repair when the repaired files now pass, inst
     // The repair is right, but the machine is too slow to confirm it, as in the live rebuild.
     workflow.workspace.setCompiler(async files=>({id:'verify',name:'Isolated frontend and backend verification',status:isRepaired(files)&&!slow?'passed':'failed',evidence:isRepaired(files)?'The backend check did not finish':'frontend/preview.html: broken'}));
     await workflow.confirm(buildId);let view=await wait(workflow,buildId,['completed','failed']);
-    assert.equal(view.status,'failed');assert.equal(generations,1);assert.equal(edits,2);
+    assert.equal(view.status,'failed');assert.equal(generations,1);const paid=edits;assert.equal(paid,4,'the repair and one question with two answers');
     slow=false;await workflow.retry(buildId);view=await wait(workflow,buildId,['completed','failed']);
     assert.equal(view.status,'completed',view.error?.message);
-    assert.equal(generations,1,'nothing was generated again');assert.equal(edits,2,'the repair was not bought again');
+    assert.equal(generations,1,'nothing was generated again');assert.equal(edits,paid,'the repair was not bought again');
     assert.ok(isRepaired(store.read().versionFiles[store.read().projects[view.projectId].currentVersionId!]));
   }finally{store.close();await rm(directory,{recursive:true,force:true});}
 });

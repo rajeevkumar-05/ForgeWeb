@@ -16,14 +16,15 @@ export function editPrompt(spec:MasterSpecification,request:EditRequest):string{
  ...(classes?.length?[`frontend/src/styles.css defines only these CSS classes: ${classes.join(' ')}. New or changed className values must use them, reuse the file's existing ones, or come with a matching rule added to frontend/src/styles.css; an undefined new class is rejected.`]:[]),
  JSON.stringify({product:spec.productName,request:request.prompt,requirements:spec.requirements.map(r=>({id:r.id,title:r.title})),apiRoutes:spec.architecture.backend.routes,files:request.files.map(f=>({path:f.path,digest:f.digest,characters:f.content.length})),source:request.context.snippets})].join('\n\n');
 }
-export function applyEditPatch(files:GeneratedFile[],raw:unknown,requirementIds:string[]):{files:GeneratedFile[];modifiedFiles:string[]}{
+/** `extraPaths`: files outside the editable set that the caller checks itself. */
+export function applyEditPatch(files:GeneratedFile[],raw:unknown,requirementIds:string[],extraPaths:string[]=[]):{files:GeneratedFile[];modifiedFiles:string[]}{
  if(!raw||typeof raw!=='object')throw new ApiError(422,'EDIT_INVALID_PATCH','The editor returned an invalid patch; no files changed.');
  const patch=raw as EditPatch;
  if(patch.status==='needs_context')throw new ApiError(422,'EDIT_NEEDS_CONTEXT',typeof patch.message==='string'?patch.message.slice(0,500):'More source context is required; no files changed.');
  if(patch.status!=='edited'||!Array.isArray(patch.edits)||patch.edits.length===0||patch.edits.length>12)throw new ApiError(422,'EDIT_INVALID_PATCH','The editor did not return a bounded, nonempty change.');
  const candidate=structuredClone(files),modified=new Set<string>();let bytes=0;
  for(const operation of patch.edits){
-  if(!operation||typeof operation.path!=='string'||typeof operation.before!=='string'||typeof operation.after!=='string'||safePath(operation.path)!==operation.path||!editable(operation.path))throw new ApiError(422,'EDIT_INVALID_PATCH','The editor targeted an unsafe or unsupported file.');
+  if(!operation||typeof operation.path!=='string'||typeof operation.before!=='string'||typeof operation.after!=='string'||safePath(operation.path)!==operation.path||!editable(operation.path)&&!extraPaths.includes(operation.path))throw new ApiError(422,'EDIT_INVALID_PATCH','The editor targeted an unsafe or unsupported file.');
   bytes+=Buffer.byteLength(operation.before)+Buffer.byteLength(operation.after);if(bytes>180000)throw new ApiError(422,'EDIT_INVALID_PATCH','The edit exceeds the supported patch size.');
   // The bindings are derived from shared/application-schema.json. An edited binding could
   // make the backend agree with itself instead of the schema, so it is refused here.

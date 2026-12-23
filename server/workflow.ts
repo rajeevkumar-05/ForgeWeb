@@ -28,7 +28,7 @@ import { AGENT_POLICY, createTasks, enforceImplementationTask, implementationFil
 import { ProjectWorkspaceService } from "./project-workspace.ts";
 import {createFrontendSupportFiles} from './providers/generation-provider.ts';
 import {graphifyHash,type GraphifyStatus} from './project-graphify.ts';
-import { applyProviderPlan, type ApplicationGenerationProvider } from "./providers/generation-provider.ts";
+import { applicationIssue, applyProviderPlan, type ApplicationGenerationProvider } from "./providers/generation-provider.ts";
 import { JsonStore } from "./store.ts";
 import {persistentRepository} from './generation/persistent-repository.ts';
 import {versionSourceHash} from './version-validation.ts';
@@ -40,10 +40,14 @@ import { actionFor, classifyApiError } from "./providers/errors.ts";
 import { selectEditContext } from "./generation/edit-context.ts";
 import { applyEditPatch } from "./generation/project-edit.ts";
 import { failureSummary } from "./generation/failure-evidence.ts";
-import { affectedPaths, newSourceIssues, repairPrompt, repairSourcePaths } from "./generation/repair-loop.ts";
+import { affectedPaths, CONTRACT, newSourceIssues, repairContext, repairPrompt, sameFailure, scenarioCorrectionIssue } from "./generation/repair-loop.ts";
 
 /** How often a build continues by itself after one file stayed unusable. Only that file is requested again. */
 const MAX_AUTOMATIC_CONTINUATIONS = 1;
+/** Answers in a row that repair nothing (a question, a change that does not fit) before a build stops asking. */
+const MAX_UNUSABLE_REPAIRS = 3;
+/** An answer that changed no file, and why. `question`: the editor asked for something instead of repairing. */
+type UnusableRepair = { reason: string; question: boolean };
 
 export type WorkflowOptions = {
   /** FORGEWEB_MAX_CONCURRENT_BUILDS; 0 disables the limit. Default 2. */
@@ -668,8 +672,14 @@ export class BuildWorkflow {
         }
       } else if (this.generationProvider) {
         const provider = this.generationProvider;
-        const providerPlan = await this.metered(buildId, () => provider.plan(sourcePrompt, fallbackSpecification, (detail) => this.stage(buildId, "specifying", detail)));
-        specification = applyProviderPlan(fallbackSpecification, providerPlan, this.generationProvider);
+        const plan = async () => applyProviderPlan(fallbackSpecification, await this.metered(buildId, () => provider.plan(sourcePrompt, fallbackSpecification, (detail) => this.stage(buildId, "specifying", detail))), provider);
+        try { specification = await plan(); }
+        catch (error) {
+          // The request worked, but the plan could not be used. Asking once more usually settles it.
+          if (!(provider as { continuesFromSavedFiles?: boolean }).continuesFromSavedFiles || !["invalid_output", "truncated", "safety"].includes(classifyApiError(error))) throw error;
+          await this.stage(buildId, "specifying", "The plan could not be read. Asking for it once more.");
+          specification = await plan();
+        }
       } else if (!this.legacyTemplates) {
         throw new ApiError(422, 'CRUD_PROMPT_NEEDS_DETAIL', 'For a local CRUD website, name the collections and fields. Example: Build an inventory CRUD website. Items: name, SKU (unique), quantity (integer, min 0).');
       }
@@ -974,10 +984,15 @@ export class BuildWorkflow {
 
       await this.stage(buildId, "validating", "Validating paths, security boundary, tests, provenance, and requirement coverage.");
       const runChecks = async (candidate: GeneratedFile[]) => {
+        // Accepted files can still disagree with each other; this used to end the build without a repair.
+        const assembled = !specification!.crud && (this.generationProvider as { continuesFromSavedFiles?: boolean } | undefined)?.continuesFromSavedFiles ? applicationIssue(candidate, specification!) : Promise.resolve(undefined);
+        assembled.catch(() => undefined);
         const result = specification!.crud ? await verifyCrudFiles(specification!, candidate) : validate(specification!, candidate, findings);
         const run = specification!.crud ? result.at(-1) : specification!.generator?.mode !== 'deterministic' ? await this.workspace.verifyGenerated(candidate) : undefined;
         if (specification!.generator?.mode !== 'deterministic' && !run) throw new ApiError(503, 'VALIDATOR_UNAVAILABLE', 'Full-stack verification is unavailable. Restore the runtime verifier and retry this build.');
         if (run && !specification!.crud) result.push(run);
+        const issue = await assembled;
+        if (issue) result.push({ id: id("check"), name: "Complete application source", status: "failed", evidence: issue });
         return { checks: result, execution: run };
       };
       let { checks, execution } = await runChecks(files);
@@ -985,22 +1000,32 @@ export class BuildWorkflow {
       // affected files go to the editor; the build keeps its last generated files
       // if every attempt fails. Deterministic and CRUD builds are never sent to a model.
       const maxRepairs = this.options.maxRepairAttempts ?? 3;
-      let unfixed: string[] | undefined, unusable: string | undefined;
-      for (let attempt = 1; attempt <= maxRepairs && checks.some((check) => check.status === 'failed') && !specification.crud && specification.generator?.mode !== 'deterministic' && this.generationProvider?.edit; attempt++) {
+      const failure = (): ValidationCheck | undefined => {
+        const failed = checks.filter((check) => check.status === 'failed');
+        return failed.length > 1 ? { ...failed[0], evidence: failed.map((check) => `${check.name}: ${check.evidence}`).join('\n\n') } : failed[0];
+      };
+      const repairable = !specification.crud && specification.generator?.mode !== 'deterministic' && Boolean(this.generationProvider?.edit);
+      let unfixed: string[] | undefined, unusable: UnusableRepair | undefined;
+      // The same failure gets maxRepairs changes. A change that leads to a different failure is
+      // progress and starts that count again, within twice as many requests in total. An answer
+      // that changes nothing is replied to; it does not use up a change, but only a few are paid for.
+      for (let attempt = 1, repeats = 0, silent = 0; repairable && repeats < maxRepairs && attempt <= maxRepairs * 2 + 1 && silent < MAX_UNUSABLE_REPAIRS; attempt++) {
+        const failed = failure();
+        if (!failed) break;
         await this.workspace.assertValidatorReady();
-        const failed = checks.find((check) => check.status === 'failed')!;
         await this.store.mutate((database) => { database.builds[buildId].validationChecks = checks; });
-        await this.stage(buildId, "validating", `${failed.name} failed. Targeted repair ${attempt}/${maxRepairs}: sending only the failing evidence and affected files.`);
-        const repaired = await this.repairOnce(buildId, specification, files, failed, attempt, maxRepairs, implementationTask, unfixed, unusable);
-        // The change did not fit the files. The next attempt is told why, so it is a new request.
-        if (typeof repaired === "string") { unusable = repaired; continue; }
-        unusable = undefined;
-        // No file changed, so another attempt would send the same evidence and source
-        // again. It is not paid for; the build fails as resumable instead.
+        await this.stage(buildId, "validating", `${failed.name} failed. Targeted repair ${attempt}: sending the failing evidence and the affected files.`);
+        const repaired = await this.repairOnce(buildId, specification, files, failed, { attempt, maxAttempts: Math.max(maxRepairs, attempt), last: silent + 1 === MAX_UNUSABLE_REPAIRS || attempt === maxRepairs * 2 + 1, contractCorrection: repeats > 0 }, implementationTask, unfixed, unusable);
+        // Only the provider itself can stop the repairs (its key, its budget, no connection).
         if (!repaired) break;
+        // The change did not fit the files, or the editor asked something. The next request answers that.
+        if ("reason" in repaired) { unusable = repaired; silent++; continue; }
+        unusable = undefined; silent = 0;
         files = repaired.files;
         ({ checks, execution } = await runChecks(files));
-        unfixed = checks.some((check) => check.status === 'failed' && check.name === failed.name && check.evidence === failed.evidence) ? repaired.modifiedFiles : undefined;
+        const next = failure(), same = Boolean(next && next.name === failed.name && sameFailure(next.evidence, failed.evidence));
+        repeats = same ? repeats + 1 : 0;
+        unfixed = same ? repaired.modifiedFiles : undefined;
         if (unfixed) await this.store.mutate((database) => {
           const record = database.builds[buildId].repairs?.at(-1);
           if (record?.attempt === attempt) Object.assign(record, { status: "failed", message: `Changed ${repaired.modifiedFiles.join(", ")}, but ${failed.name} still fails with the same evidence.` });
@@ -1008,7 +1033,7 @@ export class BuildWorkflow {
       }
       if(checks.some(check => check.status === 'failed')){
         await this.store.mutate(database=>{database.builds[buildId].validationChecks=checks;});
-        const stopped = checks.find(check => check.status === 'failed')!;
+        const stopped = failure()!;
         throw new ApiError(422,'FULL_STACK_VERIFICATION_FAILED',failureSummary(stopped.name,stopped.evidence));
       }
       await this.store.mutate((database) => {
@@ -1062,12 +1087,14 @@ export class BuildWorkflow {
     }
   }
 
-  /** One targeted repair attempt. Returns the repaired files, why the change did not fit, or undefined when nothing safe changed. */
-  private async repairOnce(buildId: string, specification: MasterSpecification, files: GeneratedFile[], failed: ValidationCheck, attempt: number, maxAttempts: number, implementationTask: AgentTask, unfixed?: string[], unusable?: string): Promise<{ files: GeneratedFile[]; modifiedFiles: string[] } | string | undefined> {
-    const provider = this.generationProvider!;
+  /** One targeted repair request: the repaired files, why the answer changed nothing, or undefined when the provider cannot continue. */
+  private async repairOnce(buildId: string, specification: MasterSpecification, files: GeneratedFile[], failed: ValidationCheck, plan: { attempt: number; maxAttempts: number; last: boolean; contractCorrection: boolean }, implementationTask: AgentTask, unfixed?: string[], unusable?: UnusableRepair): Promise<{ files: GeneratedFile[]; modifiedFiles: string[] } | UnusableRepair | undefined> {
+    const provider = this.generationProvider!, { attempt } = plan;
     // Includes the files the editor asked for in the previous attempt.
-    const paths = affectedPaths([failed.evidence, unusable ?? ""].join("\n"), files);
-    const prompt = repairPrompt(failed, paths, attempt, maxAttempts, unfixed, unusable);
+    const paths = affectedPaths([failed.evidence, unusable?.reason ?? ""].join("\n"), files);
+    const contract = files.find((file) => file.path === CONTRACT)?.content;
+    const contractCorrection = plan.contractCorrection && Boolean(contract) && failed.evidence.includes("Independent value assertion failed");
+    const prompt = repairPrompt(failed, paths, attempt, plan.maxAttempts, unfixed, unusable?.reason, { question: unusable?.question, contractCorrection });
     const record = async (status: RepairAttempt["status"], message: string, modifiedFiles: string[] = []) => {
       await this.store.mutate((database) => {
         const build = database.builds[buildId];
@@ -1075,27 +1102,32 @@ export class BuildWorkflow {
       });
     };
     try {
-      // Whole files: an editor that sees half a file writes the other half again.
-      const context = { status: "ready" as const, ...selectEditContext(files, paths.length ? repairSourcePaths(paths, files).join(" ") : prompt) };
+      const context = { status: "ready" as const, ...(paths.length ? repairContext(files, paths) : selectEditContext(files, prompt)) };
       const patch = await this.metered(buildId, () => provider.edit!(specification, { prompt, files, context }));
-      const candidate = applyEditPatch(files, patch, specification.requirements.map((requirement) => requirement.id));
+      const candidate = applyEditPatch(files, patch, specification.requirements.map((requirement) => requirement.id), contractCorrection ? [CONTRACT] : []);
       enforceImplementationTask(implementationTask, candidate.files);
+      const corrected = candidate.modifiedFiles.includes(CONTRACT);
+      const refused = corrected ? scenarioCorrectionIssue(contract!, candidate.files.find((file) => file.path === CONTRACT)!.content, failed.evidence) : undefined;
+      if (refused) throw new ApiError(422, "EDIT_INVALID_PATCH", `${refused} No file changed.`);
       const broken = await newSourceIssues(files, candidate.files, candidate.modifiedFiles);
       if (broken.length) throw new ApiError(422, "EDIT_BREAKS_SOURCE", `The change was refused because it would break the source: ${broken.slice(0, 3).join("; ").slice(0, 400)}. No file changed.`);
-      await this.store.mutate((database) => { database.files[buildId] = candidate.files; database.builds[buildId].filePaths = candidate.files.map((file) => file.path); });
+      await this.store.mutate((database) => {
+        const build = database.builds[buildId];
+        database.files[buildId] = candidate.files;
+        build.filePaths = candidate.files.map((file) => file.path);
+        // Never silent: the user is told that a test expectation, not the application, was changed.
+        if (corrected) build.reviewFindings.push({ id: id("finding"), severity: "warning", message: `An expected value in an API scenario contradicted its own requests and was corrected. Check this result by hand: ${failed.evidence.replace(/\s+/g, " ").slice(0, 300)}` });
+      });
       await record("repaired", `Changed ${candidate.modifiedFiles.join(", ")}; re-running validation.`, candidate.modifiedFiles);
       return candidate;
     } catch (error) {
-      // A spent budget stops repairs immediately; any other failure leaves the files unchanged and ends the repair loop.
+      // A spent budget stops repairs immediately.
       if (error instanceof ApiError && error.code === "GENERATION_BUDGET_EXCEEDED") { await record("failed", error.message); throw error; }
-      const remaining = maxAttempts - attempt;
-      const asksForMore = error instanceof ApiError && error.code === "EDIT_NEEDS_CONTEXT" && affectedPaths(error.message, files).some((path) => !paths.includes(path));
-      if (remaining && error instanceof ApiError && (asksForMore || ["EDIT_STALE_PATCH", "EDIT_INVALID_PATCH", "EDIT_BREAKS_SOURCE"].includes(error.code))) {
-        await record("no_change", `${error.message} The next attempt is told why.`);
-        return error.message;
-      }
-      await record("no_change", `${error instanceof Error ? error.message : "Repair failed."} No file changed.${remaining ? ` The remaining ${remaining} repair attempt(s) were not sent because they would repeat the same request.` : ""}`);
-      return undefined;
+      const reason = error instanceof Error ? error.message : "Repair failed.";
+      const answered = error instanceof ApiError && (/^EDIT_|^CHANGE_BUDGET_EXCEEDED$|^PATH_SCOPE_VIOLATION$/.test(error.code) && error.code !== "EDIT_PROVIDER_FAILED" || ["invalid_output", "truncated", "safety"].includes(classifyApiError(error)));
+      if (!answered) { await record("no_change", `${reason} No file changed.`); return undefined; }
+      await record("no_change", plan.last ? `${reason} No file changed. The same failure was sent ${MAX_UNUSABLE_REPAIRS} times without a usable repair, so it is not paid for again.` : `${reason} The next request answers this.`);
+      return { reason, question: error.code === "EDIT_NEEDS_CONTEXT" };
     }
   }
 

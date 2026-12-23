@@ -1,8 +1,10 @@
 // Run in a fresh, network-disabled Python process before generated tests can seed its database.
-export const schemaWorkflowVerification = String.raw`import os,json,re,sys,subprocess,threading
+export const schemaWorkflowVerification = String.raw`import os,json,re,sys,subprocess,threading,math,time,sqlite3
+from datetime import datetime,timezone
 from pathlib import Path
 from urllib.parse import urlsplit,quote
-os.environ['APP_DATABASE_PATH']='/tmp/forgeweb-independent-workflows.sqlite3'
+DATABASE='/tmp/forgeweb-independent-workflows.sqlite3'
+os.environ['APP_DATABASE_PATH']=DATABASE
 path=Path('/app/shared/application-schema.json')
 if not path.exists():
     print('FORGEWEB_SCHEMA_WORKFLOWS '+json.dumps({'status':'legacy-unavailable','limitations':'No canonical schema; independent workflow verification was not performed.'}))
@@ -32,6 +34,24 @@ def normalized(value,definitions,seen=frozenset()):
         # called "title" or "description" must still be compared.
         result[key]={name:normalized(field,definitions,seen) for name,field in item.items()} if key=='properties' and isinstance(item,dict) else normalized(item,definitions,seen)
     return result
+def shown(value,limit=500):
+    text=json.dumps(value,ensure_ascii=False,default=str)
+    return text if len(text)<=limit else text[:limit]+' (shortened)'
+def differences(found,expected,at=''):
+    if found==expected: return []
+    if isinstance(found,dict) and isinstance(expected,dict):
+        lines=[]
+        for key in sorted(set(found)|set(expected),key=str):
+            place=at+'/'+str(key)
+            if key not in expected: lines.append(place+' is not in the contract')
+            elif key not in found: lines.append(place+' is missing; the contract has '+shown(expected[key],120))
+            else: lines+=differences(found[key],expected[key],place)
+        return lines
+    return [at+' is '+shown(found,120)+'; the contract has '+shown(expected,120)]
+def model_problem(kind,route,declared,expected):
+    if declared is None: return kind+' model disagrees with canonical binding: '+route['path']+'. '+route['method']+' '+route['path']+' declares no '+kind.lower()+' model'
+    lines=differences(normalized(declared,components),expected)
+    return kind+' model disagrees with canonical binding: '+route['path']+'. '+route['method']+' '+route['path']+': '+'; '.join(lines[:6]) if lines else None
 def expected_schema(name,array=False):
     model=getattr(models,name)
     definition=model.model_json_schema()
@@ -40,18 +60,17 @@ def expected_schema(name,array=False):
 def body_schema(operation):
     return operation.get('content',{}).get('application/json',{}).get('schema')
 routes=schema['routes']
+problems=[]
 for route in routes:
     operation=actual.get('paths',{}).get(route['path'],{}).get(route['method'].lower())
-    assert operation is not None,'Canonical route/method missing: '+route['method']+' '+route['path']
-    if route.get('requestModel'):
-        declared=body_schema(operation.get('requestBody',{}))
-        assert declared is not None and normalized(declared,components)==expected_schema(route['requestModel']),'Request model disagrees with canonical binding: '+route['path']
-    status=str(route['successStatus'])
-    response=operation.get('responses',{}).get(status)
-    assert response is not None,'Canonical success status missing: '+route['path']
-    if route.get('responseModel'):
-        declared=body_schema(response)
-        assert declared is not None and normalized(declared,components)==expected_schema(route['responseModel'],route.get('responseArray',False)),'Response model disagrees with canonical binding: '+route['path']
+    if operation is None:
+        problems.append('Canonical route/method missing: '+route['method']+' '+route['path']);continue
+    if route.get('requestModel'): problems.append(model_problem('Request',route,body_schema(operation.get('requestBody',{})),expected_schema(route['requestModel'])))
+    response=operation.get('responses',{}).get(str(route['successStatus']))
+    if response is None: problems.append('Canonical success status missing: '+route['path']+'. '+route['method']+' '+route['path']+' must declare status_code='+str(route['successStatus']))
+    elif route.get('responseModel'): problems.append(model_problem('Response',route,body_schema(response),expected_schema(route['responseModel'],route.get('responseArray',False))))
+problems=[problem for problem in problems if problem]
+assert not problems,'\n'.join(problems[:6])
 def pointer(value,path):
     if path=='': return True,value
     try:
@@ -82,12 +101,24 @@ def matching_route(method,path):
         pattern=re.sub(r'\\\{[^{}]+\\\}',r'[^/]+',re.escape(route['path']))
         if route['method']==method and re.fullmatch(pattern,pathname): return route
     raise AssertionError('Workflow targets an undeclared route')
+def instant(text):
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}.*',text): return None
+    try: moment=datetime.fromisoformat(text.replace('Z','+00:00'))
+    except ValueError: return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 def equal_json(left,right):
-    if type(left) in (int,float) and type(right) in (int,float): return left==right
+    if type(left) in (int,float) and type(right) in (int,float): return left==right or math.isclose(left,right,rel_tol=1e-9,abs_tol=1e-9)
     if type(left)!=type(right): return False
     if isinstance(left,list): return len(left)==len(right) and all(equal_json(a,b) for a,b in zip(left,right))
     if isinstance(left,dict): return left.keys()==right.keys() and all(equal_json(left[key],right[key]) for key in left)
-    return left==right
+    # The same moment can be written as ...Z or ...+00:00.
+    return left==right or isinstance(left,str) and instant(left) is not None and instant(left)==instant(right)
+def same_except_moving(saved,live,again):
+    # A value that also changes between two reads of the running application (a clock) is no saved data.
+    if equal_json(live,again): return equal_json(saved,live)
+    if isinstance(live,dict) and isinstance(again,dict) and isinstance(saved,dict): return live.keys()==saved.keys() and all(same_except_moving(saved[key],live[key],again.get(key)) for key in live)
+    if isinstance(live,list) and isinstance(again,list) and isinstance(saved,list): return len(live)==len(saved)==len(again) and all(same_except_moving(*items) for items in zip(saved,live,again))
+    return True
 # Every read after a change is repeated by a new process that has never run the application.
 # The helper loads only third-party libraries once and forks for each read; each child then
 # imports the application from its source, so nothing it answers can come from memory.
@@ -129,72 +160,143 @@ def restart_read(target,cookies):
                 assert found is not None,'Restart persistence probe returned no evidence'
                 return found
     finally: timer.cancel()
-covered=set();steps=0;assertions=0;mutation_samples={};negative_checks=0;durability_checks=0;mutated=False
-with TestClient(app) as client:
-    for workflow in schema['workflows']:
-        variables={};assert workflow['steps'],'Empty independent workflow'
-        for step in workflow['steps']:
-            target=substitute(step['path'],variables)
-            assert target.startswith('/api/') and not target.startswith('//') and not urlsplit(target).netloc,'Unsafe workflow URL'
-            route=matching_route(step['method'],target)
-            body=substitute(step.get('body'),variables)
-            response=client.request(step['method'],target,**({'json':body} if 'body' in step else {}))
-            assert response.status_code==step['expectedStatus'],'Independent workflow status failed: '+workflow['name']+' '+step['method']+' '+route['path']
-            value=response.json() if response.content else None
-            durable=None
-            if step['method']=='GET' and mutated:
-                durable=restart_read(target,dict(client.cookies))
-                assert durable['status']==response.status_code,'Restart persistence status differs from live response'
-                if not step['assertions']: assert equal_json(durable['body'],value),'Restart persistence response differs'
-                durability_checks+=1
-            if 200<=response.status_code<300:
-                covered.add((route['method'],route['path']))
-                if route.get('requestModel') and step['method'] in ('POST','PUT','PATCH'):
-                    mutation_samples[(route['method'],route['path'])]=(route,target,body)
-                if route.get('responseModel'):
-                    model=getattr(models,route['responseModel'])
+def answer(response):
+    try: return response.json() if response.content else None
+    except ValueError: return response.text
+def saved_after_restart(client,target,live):
+    durable=restart_read(target,dict(client.cookies))
+    if equal_json(durable['body'],live): return durable,True
+    # Clocks are often written in whole seconds.
+    time.sleep(1.1)
+    return durable,same_except_moving(durable['body'],live,answer(client.get(target)))
+def run_workflow(client,workflow,mutated=False):
+    result={'covered':set(),'steps':0,'assertions':0,'samples':{},'reads':0,'mutated':mutated,'failures':[]}
+    failures=result['failures'];variables={};total=len(workflow['steps'])
+    assert total,'Empty independent workflow'
+    for number,step in enumerate(workflow['steps'],1):
+        target=substitute(step['path'],variables)
+        assert target.startswith('/api/') and not target.startswith('//') and not urlsplit(target).netloc,'Unsafe workflow URL'
+        route=matching_route(step['method'],target)
+        body=substitute(step.get('body'),variables)
+        place=step['method']+' '+target+' (step '+str(number)+' of '+str(total)+' in the API scenario "'+workflow['name']+'"'+(', request body '+shown(body) if 'body' in step else '')+')'
+        try: response=client.request(step['method'],target,**({'json':body} if 'body' in step else {}))
+        except Exception as error:
+            error.add_note('Raised while answering '+place+'.');raise
+        value=answer(response);status=str(response.status_code)
+        if response.status_code!=step['expectedStatus']:
+            # The later steps build on this one, so only this one is reported.
+            failures.append('Independent workflow status failed: '+workflow['name']+' '+step['method']+' '+route['path']+'. '+place+' must answer HTTP '+str(step['expectedStatus'])+', but it answered HTTP '+status+' with '+shown(value)+'.')
+            return result
+        durable=None
+        if step['method']=='GET' and result['mutated']:
+            durable=restart_read(target,dict(client.cookies))
+            if durable['status']!=response.status_code:
+                failures.append('Restart persistence status differs from live response: '+place+' answered HTTP '+status+', but HTTP '+str(durable['status'])+' after the application was restarted. The data must be saved in SQLite, not in memory.')
+                durable=None
+            elif not step['assertions'] and not equal_json(durable['body'],value) and not saved_after_restart(client,target,value)[1]:
+                failures.append('Restart persistence response differs: '+place+' answered '+shown(value)+', but '+shown(durable['body'])+' after the application was restarted.')
+            result['reads']+=1
+        if 200<=response.status_code<300:
+            result['covered'].add((route['method'],route['path']))
+            if route.get('requestModel') and step['method'] in ('POST','PUT','PATCH'):
+                result['samples'][(route['method'],route['path'])]=(route,target,body)
+            if route.get('responseModel'):
+                model=getattr(models,route['responseModel'])
+                try:
                     if route.get('responseArray'):
                         assert isinstance(value,list),'Expected response array'
                         for item in value: model.model_validate(item)
                     else: model.model_validate(value)
-            for assertion in step['assertions']:
-                exists,found=pointer(value,assertion['pointer'])
-                if 'exists' in assertion: assert exists==assertion['exists'],'Independent existence assertion failed: '+assertion['pointer']
-                else: assert exists and equal_json(found,substitute(assertion['equals'],variables)),'Independent value assertion failed: '+assertion['pointer']
-                assertions+=1
-                if durable is not None:
-                    persisted,persisted_value=pointer(durable['body'],assertion['pointer'])
-                    if 'exists' in assertion: assert persisted==assertion['exists'],'Restart persistence existence assertion failed'
-                    else: assert persisted and equal_json(persisted_value,substitute(assertion['equals'],variables)),'Restart persistence value assertion failed'
-            for name,location in step.get('capture',{}).items():
-                exists,found=pointer(value,location);assert exists and name not in variables,'Invalid workflow capture';variables[name]=found
-            steps+=1
-            if step['method'] in ('POST','PUT','PATCH','DELETE') and 200<=response.status_code<300: mutated=True
+                except Exception as error: failures.append('Response does not match the contract model '+route['responseModel']+': '+place+' answered '+shown(value)+'. '+re.sub(r'\s+',' ',str(error))[:400])
+        for assertion in step['assertions']:
+            exists,found=pointer(value,assertion['pointer'])
+            wanted=None if 'exists' in assertion else substitute(assertion['equals'],variables)
+            result['assertions']+=1
+            if 'exists' in assertion:
+                if exists!=assertion['exists']: failures.append('Independent existence assertion failed: '+assertion['pointer']+'. '+place+' answered HTTP '+status+' with '+shown(value)+'. The contract says that the response field at JSON pointer '+assertion['pointer']+(' must' if assertion['exists'] else ' must not')+' exist.');continue
+            elif not (exists and equal_json(found,wanted)):
+                failures.append('Independent value assertion failed: '+assertion['pointer']+'. '+place+' answered HTTP '+status+' with '+shown(value)+'. The contract shared/application-schema.json says that the response field at JSON pointer '+assertion['pointer']+' must be '+shown(wanted)+', but '+('it is '+shown(found) if exists else 'the response has no such field')+'.');continue
+            if durable is not None:
+                persisted,persisted_value=pointer(durable['body'],assertion['pointer'])
+                if (persisted!=assertion['exists']) if 'exists' in assertion else not (persisted and equal_json(persisted_value,wanted)):
+                    failures.append('Restart persistence value assertion failed: '+assertion['pointer']+'. '+place+' is right while the application runs, but after a restart it answers '+shown(durable['body'])+'. The data must be saved in SQLite, not in memory.')
+        for name,location in step.get('capture',{}).items():
+            exists,found=pointer(value,location)
+            if not exists or name in variables:
+                failures.append('Invalid workflow capture: '+place+' answered '+shown(value)+', which has no field at JSON pointer '+location+'.')
+                return result
+            variables[name]=found
+        result['steps']+=1
+        if step['method'] in ('POST','PUT','PATCH','DELETE') and 200<=response.status_code<300: result['mutated']=True
+    return result
+def attempt(client,workflow,mutated):
+    try: return run_workflow(client,workflow,mutated),None
+    except Exception as error: return None,error
+def saved_state():
+    if not os.path.exists(DATABASE): return None
+    copy=sqlite3.connect(':memory:');source=sqlite3.connect(DATABASE)
+    try: source.backup(copy)
+    finally: source.close()
+    return copy
+def return_to(copy):
+    if copy is None or not os.path.exists(DATABASE): return
+    target=sqlite3.connect(DATABASE)
+    try: copy.backup(target)
+    finally: target.close()
+covered=set();steps=0;assertions=0;mutation_samples={};negative_checks=0;durability_checks=0;mutated=False;failures=[]
+with TestClient(app) as client:
+    beginning=saved_state()
+    for index,workflow in enumerate(schema['workflows']):
+        result,error=attempt(client,workflow,mutated)
+        # Scenarios are independent. One that only fails because of an earlier scenario's
+        # records (a count, a first list entry) is repeated on the data the application started with.
+        if index and (error or result['failures']):
+            return_to(beginning);client.cookies.clear()
+            result,error=attempt(client,workflow,False)
+        if error:
+            for failure in failures[:3]: error.add_note(failure)
+            raise error
+        failures+=result['failures'];covered|=result['covered'];steps+=result['steps'];assertions+=result['assertions']
+        durability_checks+=result['reads'];mutation_samples.update(result['samples']);mutated=mutated or result['mutated']
+    assert not failures,'\n'.join(failures[:6])
     for route,target,body in mutation_samples.values():
         assert isinstance(body,dict),'Canonical mutation model requires an object body'
         invalid=[]
         for field,rules in schema['models'][route['requestModel']]['fields'].items():
-            def changed(value):
-                result=json.loads(json.dumps(body));result[field]=value;invalid.append(result)
+            def changed(value,reason):
+                result=json.loads(json.dumps(body));result[field]=value;invalid.append((result,field+' '+reason))
             if rules.get('required',True):
-                result=json.loads(json.dumps(body));result.pop(field,None);invalid.append(result)
-            if not rules.get('nullable',False): changed(None)
+                result=json.loads(json.dumps(body));result.pop(field,None);invalid.append((result,field+' is required but missing'))
+            if not rules.get('nullable',False): changed(None,'must not be null')
             if rules.get('enum'):
-                if rules['type']=='string': changed('__FORGEWEB_INVALID_ENUM__')
-                elif rules['type'] in ('integer','number'): changed(max(rules['enum'])+1)
-            if 'minimum' in rules: changed(rules['minimum']-1)
-            if 'maximum' in rules: changed(rules['maximum']+1)
-            if rules.get('minLength',0)>0: changed('')
-            if 'maxLength' in rules: changed('x'*(rules['maxLength']+1))
-            if rules.get('format'): changed('not-a-valid-'+rules['format'])
-        result=json.loads(json.dumps(body));result['__unexpected_field__']=True;invalid.append(result)
-        for payload in invalid[:100]:
-            response=client.request(route['method'],target,json=payload)
-            assert response.status_code==422,'Canonical invalid input was not rejected: '+route['method']+' '+route['path']
+                if rules['type']=='string': changed('__FORGEWEB_INVALID_ENUM__','is not one of the allowed values')
+                elif rules['type'] in ('integer','number'): changed(max(rules['enum'])+1,'is not one of the allowed values')
+            if 'minimum' in rules: changed(rules['minimum']-1,'is below the minimum')
+            if 'maximum' in rules: changed(rules['maximum']+1,'is above the maximum')
+            if rules.get('minLength',0)>0: changed('','is too short')
+            if 'maxLength' in rules: changed('x'*(rules['maxLength']+1),'is too long')
+            if rules.get('format'): changed('not-a-valid-'+rules['format'],'has the wrong format')
+        result=json.loads(json.dumps(body));result['__unexpected_field__']=True;invalid.append((result,'__unexpected_field__ is not in the contract'))
+        for payload,reason in invalid[:100]:
+            place=route['method']+' '+route['path']
+            try: response=client.request(route['method'],target,json=payload)
+            except Exception as error:
+                error.add_note('Raised while answering '+place+' with an invalid request body ('+reason+'), which must be refused with HTTP 422.');raise
+            if response.status_code!=422: failures.append('Canonical invalid input was not rejected: '+place+'. The request body '+shown(payload,300)+' is invalid ('+reason+') and must be refused with HTTP 422, but the answer was HTTP '+str(response.status_code)+' with '+shown(answer(response),200)+'.')
             negative_checks+=1
+    assert not failures,'\n'.join(failures[:5])
+    readable=[route['path'] for route in routes if route['method']=='GET' and '{' not in route['path']]
+    # A scenario may end without a read after its last change; the lists are read here instead.
+    if mutated and not durability_checks:
+        for target in readable:
+            response=client.get(target)
+            if response.status_code>=300: continue
+            durable,same=saved_after_restart(client,target,answer(response))
+            assert durable['status']==response.status_code and same,'Restart persistence response differs: GET '+target+' answered '+shown(answer(response))+', but '+shown(durable['body'])+' after the application was restarted.'
+            durability_checks+=1
 assert all((route['method'],route['path']) in covered for route in routes),'Independent workflows do not successfully cover all declared routes'
 assert assertions>0,'Independent workflows contain no value assertions'
 restart.stdin.close();restart.wait(timeout=30)
-if mutated: assert durability_checks>0,'No independent persisted read was executed after mutation'
+if mutated and readable: assert durability_checks>0,'No independent persisted read was executed after mutation'
 print('FORGEWEB_SCHEMA_WORKFLOWS '+json.dumps({'status':'passed','workflows':len(schema['workflows']),'steps':steps,'assertions':assertions,'negativeChecks':negative_checks,'restartReads':durability_checks,'routesCovered':len(covered),'limitations':'Executed schema API scenarios and process-restart reads; browser journeys and unmodeled business rules still need separate evidence.'}))
 `;

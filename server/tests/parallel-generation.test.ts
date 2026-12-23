@@ -96,7 +96,7 @@ test('frontend and backend are written side by side into one valid application',
     for(const path of generated){assert.ok(files.some(file=>file.path===path),path);assert.ok(saved.has(path),`${path} was saved`);}
     assert.match(progress.join('\n'),/\d+ of 17 files ready\. Writing \d+ at the same time: /);assert.match(progress.at(-1)!,/^17 of 17 files ready\.$/);
     assert.match(files.find(file=>file.path==='frontend/preview.html')!.content,/\.app-header\{margin:0\}/);
-    assert.match(state.prompts['backend/app/main.py'],/ROUTER CONVENTION/);assert.match(state.prompts['backend/app/main.py'],/STARTUP: [\s\S]*do not import app\.services/);
+    assert.match(state.prompts['backend/app/main.py'],/ROUTER CONVENTION/);for(const path of ['backend/app/services/application_service.py','backend/app/api/routes.py'])assert.match(state.prompts[path],/API SCENARIOS: [\s\S]*"expectedStatus"/);for(const path of ['backend/app/main.py','backend/app/models/domain.py'])assert.doesNotMatch(state.prompts[path],/API SCENARIOS/);assert.match(state.prompts['backend/app/main.py'],/STARTUP: [\s\S]*do not import app\.services/);
     // Same files from the saved copies: nothing is requested, whatever order they finished in.
     state.requests.length=0;await new GeminiGenerationProvider('key','gemini-3.8-flash',new GenerationEvidence(dir),{staged:true,parallel:12}).generate(spec);
     assert.deepEqual(state.requests,[]);

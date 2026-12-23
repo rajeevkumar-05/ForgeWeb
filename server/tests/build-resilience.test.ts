@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import type {GeneratedFile,MasterSpecification} from '../domain.ts';
 import {ApiError} from '../lib.ts';
 import type {EditPatch} from '../generation/project-edit.ts';
-import {failureEvidence,failureSummary} from '../generation/failure-evidence.ts';
+import {EVIDENCE_LIMIT,failureEvidence,failureSummary} from '../generation/failure-evidence.ts';
 import {redactText} from '../project-runtime.ts';
 import {affectedPaths} from '../generation/repair-loop.ts';
 import {classifyHttpFailure} from '../providers/errors.ts';
@@ -136,7 +136,7 @@ test('a failed backend check keeps the cause and the application files, not the 
   assert.deepEqual(affectedPaths(outside,files),['backend/app/services/application_service.py','backend/app/api/routes.py','backend/app/main.py'],'the backend files are sent even when none is named');
   const pytest=failureEvidence(`____ test_create ____\n${'    setup line\n'.repeat(300)}>       assert response.status_code == 201\nE       assert 500 == 201\n/app/backend/tests/test_api.py:12: AssertionError\nFAILED tests/test_api.py::test_create - assert 500 == 201`);
   assert.match(pytest,/E {7}assert 500 == 201[\s\S]*FAILED tests\/test_api\.py/);assert.doesNotMatch(pytest,/setup line/);
-  assert.equal(failureEvidence(`frontend/src/App.tsx(3,4): error TS2304\n${'x'.repeat(3_000)}`).length,1_500,'compiler output keeps its beginning');
+  assert.equal(failureEvidence(`frontend/src/App.tsx(3,4): error TS2304\n${'x'.repeat(EVIDENCE_LIMIT*2)}`).length,EVIDENCE_LIMIT,'compiler output keeps its beginning');
 });
 
 test('files the editor asks for are sent with its next attempt',()=>approved(async(store,buildId)=>{

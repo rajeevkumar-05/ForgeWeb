@@ -1,7 +1,8 @@
 /** One readable sentence for the page. The complete evidence stays with the failed check. */
 export function failureSummary(name: string, evidence: string): string {
   const lines = evidence.split("\n"), last = lines.findLastIndex((line) => /^\s+File "/.test(line));
-  if (last < 0) return evidence;
+  // An answer that differs from the contract is a sentence of its own, not an error in a file.
+  if (last < 0) return evidence.replace(/^Docker run failed or timed out\.\s*/, "").replace(/Traceback \(most recent call last\):\s*/, "").replace(/^AssertionError:\s*/, "").slice(0, 700) || evidence;
   // After the last call and its source line comes the error itself.
   const cause = lines.slice(last + 1).filter((line, index) => index > 0 || !/^\s/.test(line)).join(" ").replace(/\s+/g, " ").trim().slice(0, 240);
   const file = [...evidence.matchAll(/File "(?:\/app\/)?((?:backend|app)\/[^"]+)", line (\d+)/g)].at(-1);
@@ -9,7 +10,7 @@ export function failureSummary(name: string, evidence: string): string {
 }
 
 /** Longest evidence kept of one failed check. */
-export const EVIDENCE_LIMIT = 1_500;
+export const EVIDENCE_LIMIT = 5_000;
 
 /**
  * The part of a failed check that explains it. Python and pytest print the calls through

@@ -30,7 +30,7 @@ export function classifyApiError(error: unknown): ProviderErrorKind {
   const kind = (error as ApiError & { kind?: ProviderErrorKind }).kind;
   if (kind) return kind;
   if (/TRUNCATED/.test(error.code)) return "truncated";
-  if (/INVALID_JSON|EMPTY_RESPONSE|MANIFEST_INVALID|FILE_INVALID|PYTHON|INTERACTIONS|PREVIEW/.test(error.code)) return "invalid_output";
+  if (/INVALID_JSON|EMPTY_RESPONSE|MANIFEST_INVALID|FILE_INVALID|PYTHON|INTERACTIONS|PREVIEW|APPLICATION_SCHEMA_INVALID|MODEL_PLAN_INVALID/.test(error.code)) return "invalid_output";
   if (/OUTPUT_STOPPED/.test(error.code)) return "safety";
   if (/TIMEOUT/.test(error.code)) return "timeout";
   if (/UNAVAILABLE/.test(error.code)) return "network";

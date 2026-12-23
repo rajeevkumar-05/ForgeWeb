@@ -94,6 +94,14 @@ Prices from Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
 
+- 2026-12-23, builds that stopped although they could be corrected. VeloTask Studio (`build_be56d25b43ed4e15a0fb`, $0.296) stopped because its export answered `"version": "1.0"` and the contract expects `"1"`. Six of the eight repairs recorded so far had ended the same way: the editor asked a question and the build stopped.
+  - The service and the routes are now written with the contract's API scenarios (`API SCENARIOS` in `generateFile`). Before, the model was tested against expectations it never saw. This changes the cache keys of these two files.
+  - `schema-workflow-verification.ts` says what was asked, answered and expected, and reports all problems at once. A scenario that fails only because of an earlier one is repeated on the data the application started with. Clock values, `Z` versus `+00:00` and rounding noise are no differences. An application without a parameter-free list is valid.
+  - The repair loop (`execute`, `repairOnce`): a question is answered and asked again, at most three unusable answers in a row; a change that leads to a different failure is progress; at most seven requests. `repairContext` sends whole files, including the contract.
+  - After a repair that did not help, the editor may correct one impossible number or text in the contract's scenarios (`scenarioCorrectionIssue`). It is shown as a review warning.
+  - Problems that only the assembled application shows (`applicationIssue`) are repaired. They used to end the build, and every resume, with the same saved files. An unreadable plan and a rejected contract are asked for once more.
+  - Tests: `build-dead-ends.test.ts`, `scenario-verification.test.ts`. Two older tests expected the stop after one question; they now check that no request is sent twice unchanged and that the number is limited.
+
 - 2026-12-23, repairs that could not work. ClassTrack (`build_8c2e8d9b836e4a3a91c9`, the first real build with a Stitch design, $0.301) stopped at validation. `main.py` called `application_service.ensure_seed_data()`, which the service does not have: both files are written at the same time. Without that line its files pass every check.
   - The repair was not told the cause. The error was cut to 2,000 characters before `failureEvidence` chose its lines, and the cause is at the end. Credentials are now removed without shortening.
   - The repair saw 12,000 characters of a 13,161-character file and wrote the missing half again. Build repairs now use `selectEditContext`, like AI edits: whole files, with the modules they work with.
