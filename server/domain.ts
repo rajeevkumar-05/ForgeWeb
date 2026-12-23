@@ -131,6 +131,8 @@ export type ProjectVersion = {
   validationSourceHash?: string;
   validationChecks: ValidationCheck[];
   createdAt: string;
+  /** The application's name in this version (optional for legacy records). */
+  productName?: string;
   /** Provider usage for an AI edit version (optional for legacy records). */
   usage?: import('./providers/usage.ts').UsageTotals;
 };

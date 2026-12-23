@@ -94,6 +94,11 @@ Prices from Google's pricing page, checked 2026-12-17: $0.75 per 1M input and $3
 ## Session log
 Add newest first: date, phase, changes, test results, next step.
 
+- 2026-12-23, "replace classtrack with studenttrack" in Edit with AI. The editor also chose a file it may not change, and the whole edit was refused without telling it why.
+  - `product-rename.ts`: a request that only renames the application is done without a model, in every shown place, and then checked like any other edit. The project, its specification and the exported file take the new name; restoring an earlier version brings the old one back (`ProjectVersion.productName`). Identifiers, package names, paths and download names stay.
+  - The editor is told which files it may change (`EDITABLE_FILES`). `index.html` (text and title only) and `README.md` are new on that list. A refused change is asked for again with the reason, once per kind of refusal; this includes a missing preview change (`EDIT_PREVIEW_REQUIRED`). A question of the editor still goes to the user.
+  - ClassTrack and VeloTask Studio were resumed by the user with the previous commit and finished with real Gemini without a repair: 3 and 2 further requests.
+
 - 2026-12-23, builds that stopped although they could be corrected. VeloTask Studio (`build_be56d25b43ed4e15a0fb`, $0.296) stopped because its export answered `"version": "1.0"` and the contract expects `"1"`. Six of the eight repairs recorded so far had ended the same way: the editor asked a question and the build stopped.
   - The service and the routes are now written with the contract's API scenarios (`API SCENARIOS` in `generateFile`). Before, the model was tested against expectations it never saw. This changes the cache keys of these two files.
   - `schema-workflow-verification.ts` says what was asked, answered and expected, and reports all problems at once. A scenario that fails only because of an earlier one is repeated on the data the application started with. Clock values, `Z` versus `+00:00` and rounding noise are no differences. An application without a parameter-free list is valid.

@@ -3,6 +3,7 @@ import type {
   GeneratedDatabaseInfo,
   GeneratedFile,
   MasterSpecification,
+  Project,
   ProjectVersion,
   ProjectWorkspace,
   ValidationCheck,
@@ -21,6 +22,8 @@ import {addedUndefinedClassIssues} from './generation/style-coverage.ts';
 import {inlineScriptIssues} from './generation/source-syntax.ts';
 import type {ApplicationGenerationProvider} from './providers/generation-provider.ts';
 import {applyEditPatch} from './generation/project-edit.ts';
+import {productRename,renameProduct} from './generation/product-rename.ts';
+import {classifyApiError} from './providers/errors.ts';
 import {missingContextPaths,selectEditContext} from './generation/edit-context.ts';
 import { crudSourceCheck, verifyCrudFiles } from './crud/application.ts';
 import { affectedPaths, repairPrompt } from './generation/repair-loop.ts';
@@ -299,6 +302,12 @@ function applyScopedEdit(sourceFiles: GeneratedFile[], prompt: string): { files:
   return { files, modifiedFiles: [...modified] };
 }
 
+/** The workspace, later edits and the exported file use the name the application shows. */
+function nameProject(project: Project, specification: MasterSpecification, name: string): void {
+  specification.productName = name;
+  project.name = name;
+}
+
 export class ProjectWorkspaceService {
   private editLocks=new Set<string>();
   private editor?:ApplicationGenerationProvider;
@@ -494,28 +503,46 @@ export class ProjectWorkspaceService {
     };
     let editorCalls=0;
     const callEditor=async(request:Parameters<NonNullable<ApplicationGenerationProvider['edit']>>[1])=>{await this.assertValidatorReady();editorCalls++;return withUsage(usage,()=>this.editor!.edit!(workspace.specification!,request));};
-    // A replacement that does not match the source is worth one more request, because it
-    // can name the exact mismatch. All corrections share EDIT_REPAIR_ATTEMPTS.
+    // A refused change is worth another request, because it can name the exact reason. The same
+    // kind of refusal is answered once. All corrections share EDIT_REPAIR_ATTEMPTS. A question
+    // of the editor (EDIT_NEEDS_CONTEXT) goes to the user, who can word the request differently.
     let attempt=0;
-    const mismatch=(error:unknown)=>error instanceof ApiError&&error.code==='EDIT_STALE_PATCH'?error.message:undefined;
-    const correction=(reason:string)=>`\n\nYour previous edits were rejected and nothing changed: ${reason}\nCopy each before exactly from the supplied source, including whitespace, with enough surrounding text to match one place.`;
+    const refused=new Set<string>();
+    const mismatch=(error:unknown)=>{
+      if(!(error instanceof ApiError)||refused.has(error.code)||!['EDIT_STALE_PATCH','EDIT_INVALID_PATCH','EDIT_PREVIEW_REQUIRED','EDIT_BEHAVIOR_REQUIRED'].includes(error.code)&&!['invalid_output','truncated'].includes(classifyApiError(error)))return undefined;
+      refused.add(error.code);return error.message;
+    };
+    const correction=(reason:string)=>`\n\nYour previous edits were rejected and nothing changed: ${reason}\nReturn the whole change again. Copy each before exactly from the supplied source, including whitespace, with enough surrounding text to match one place.`;
     const firstEdit=async()=>{
-      const request={prompt:editRequestPrompt(prompt,workspace.specification!),files:workspace.files,context};
-      try{return applyEditPatch(workspace.files,await callEditor(request),requirementIds);}
+      const wanted=editRequestPrompt(prompt,workspace.specification!);let request={prompt:wanted,files:workspace.files,context},asked=false;
+      for(;;)try{const result=applyEditPatch(workspace.files,await callEditor(request),requirementIds);guard(result);return result;}
       catch(error){
         // The editor named project files it was not sent: send those first, once.
-        const missing=error instanceof ApiError&&error.code==='EDIT_NEEDS_CONTEXT'?missingContextPaths(workspace.files,error.message,context):[];
+        const missing=!asked&&error instanceof ApiError&&error.code==='EDIT_NEEDS_CONTEXT'?missingContextPaths(workspace.files,error.message,context):[];
         if(missing.length){
-          attempt++;
+          attempt++;asked=true;
           context={status:context.status,...selectEditContext(workspace.files,[...missing,...context.paths].join(' '))};
-          return applyEditPatch(workspace.files,await callEditor({...request,context}),requirementIds);
+          request={...request,context};continue;
         }
-        const reason=mismatch(error);if(!reason)throw error;attempt++;return applyEditPatch(workspace.files,await callEditor({...request,prompt:request.prompt+correction(reason)}),requirementIds);
+        const reason=attempt<EDIT_REPAIR_ATTEMPTS?mismatch(error):undefined;if(!reason)throw error;
+        attempt++;request={...request,prompt:wanted+correction(reason)};
       }
     };
-    let candidate = ai?await firstEdit():applyScopedEdit(workspace.files, prompt);
-    guard(candidate);
-    let checks = await check(candidate.files,candidate.modifiedFiles);
+    // Renaming the application is plain text in many files: no model is needed or paid for.
+    const presentName=workspace.specification?.productName??'',newName=presentName?productRename(prompt,presentName):undefined;
+    let rename=newName?{name:newName,...renameProduct(workspace.files,presentName,newName)}:undefined;
+    let first:{files:GeneratedFile[];modifiedFiles:string[]}|undefined,checks:ValidationCheck[]=[];
+    if(rename?.places){
+      if(this.compiler)await this.assertValidatorReady();
+      first=rename;checks=await check(first.files,first.modifiedFiles);
+    }
+    if(!first||checks.some(item=>item.status==='failed')){
+      rename=undefined;
+      first=ai?await firstEdit():applyScopedEdit(workspace.files, prompt);
+      guard(first);
+      checks=await check(first.files,first.modifiedFiles);
+    }
+    let candidate=first;
     // Targeted repair of the AI edit itself: the failing evidence and the files the
     // edit touched go back to the editor (at most two more attempts). The previous
     // version stays current unless a repaired candidate passes every check.
@@ -564,6 +591,7 @@ export class ProjectWorkspaceService {
         validationSourceHash:versionSourceHash(candidate.files),
         validationChecks: checks,
         createdAt: now(),
+        ...(presentName?{productName:rename?.name??presentName}:{}),
         ...(usage.calls?{usage}:{}),
       };
       database.versions[versionId] = version;
@@ -576,6 +604,12 @@ export class ProjectWorkspaceService {
         specification.requirements.push({ id: requirementId, title: prompt.length > 80 ? `${prompt.slice(0, 77)}…` : prompt, description: `Follow-up change accepted in version ${versionNumber}.`, acceptanceCriteria: [`Version ${versionNumber} passes validation with this change.`], priority: "P1" });
         (specification.changeHistory ??= []).push({ id: id("change"), prompt, versionId, versionNumber, modifiedFiles: candidate.modifiedFiles, requirementId, at: now() });
       }
+      if (rename && specification) {
+        // Restoring an earlier version brings its own name back.
+        for (const earlier of existing) database.versions[earlier.id].productName ??= presentName;
+        specification.summary = specification.summary.replaceAll(presentName, () => rename!.name);
+        nameProject(project, specification, rename.name);
+      }
       project.currentVersionId = versionId;
       project.currentVersionNumber = versionNumber;
       project.status = "ready";
@@ -587,8 +621,8 @@ export class ProjectWorkspaceService {
       modifiedFiles: candidate.modifiedFiles,
       // What actually happened, in order; nothing here is simulated.
       phases: [
-        `Selected ${context.paths.length} relevant file(s) as context (${context.characters} characters)`,
-        ai ? `${editorCalls} editor call(s)${usage.lastModel ? ` with ${usage.lastModel}` : ''}${editorCalls > 1 ? `, including ${editorCalls - 1} targeted repair(s)` : ''}` : 'Applied local styling rules',
+        rename ? `Found the name ${presentName} in ${rename.places} place(s)` : `Selected ${context.paths.length} relevant file(s) as context (${context.characters} characters)`,
+        rename ? `Renamed ${presentName} to ${rename.name} without an AI request` : ai ? `${editorCalls} editor call(s)${usage.lastModel ? ` with ${usage.lastModel}` : ''}${editorCalls > 1 ? `, including ${editorCalls - 1} targeted repair(s)` : ''}` : 'Applied local styling rules',
         `Changed ${candidate.modifiedFiles.length} file(s): ${candidate.modifiedFiles.slice(0, 4).join(', ')}${candidate.modifiedFiles.length > 4 ? '…' : ''}`,
         `${checks.filter(item => item.status === 'passed').length}/${checks.length} validation checks passed`,
         'Saved as a new version; the previous version can be restored',
@@ -603,6 +637,8 @@ export class ProjectWorkspaceService {
     if (!version || version.validationStatus !== "passed") throw new ApiError(404, "VERSION_NOT_RESTORABLE", "The selected validated version was not found.");
     await this.store.mutate((database) => {
       const project = database.projects[projectId];
+      const specification = project.currentSpecificationId ? database.specifications[project.currentSpecificationId] : undefined;
+      if (version.productName && specification && specification.productName !== version.productName) nameProject(project, specification, version.productName);
       project.currentVersionId = version.id;
       project.currentVersionNumber = version.versionNumber;
       project.status = "ready";
